@@ -52,6 +52,7 @@ import { ALL_OPERATIONS, OP_REGISTRY } from '../operations.js';
 import { HOOK_PRIORITY } from '../Repository.js';
 import { declareCollectionScope } from '../repository/join-scope.js';
 import type { Plugin, RepositoryContext, RepositoryInstance } from '../types/repository.js';
+import { createError } from '../utils/error.js';
 import { declareTenantContextKey } from '../utils/scope.js';
 
 /**
@@ -199,8 +200,10 @@ export function multiTenantPlugin(options: MultiTenantOptions = {}): Plugin {
       };
       const castTenant = (tenantId: string): string | mongoose.Types.ObjectId =>
         fieldType === 'objectId' ? new mongoose.Types.ObjectId(tenantId) : tenantId;
+      // A 400 with a closed code: the caller named no tenant (a request without its organization header).
       const missingTenant = (op: string): Error =>
-        new Error(
+        createError(
+          400,
           [
             `[mongokit] Multi-tenant: Missing '${contextKey}' in context for '${op}'.`,
             '',
@@ -218,6 +221,7 @@ export function multiTenantPlugin(options: MultiTenantOptions = {}): Plugin {
             '',
             'Or set `required: false` if this collection is genuinely not tenant-scoped.',
           ].join('\n'),
+          { code: 'TENANT_CONTEXT_MISSING', meta: { op, contextKey } },
         );
 
       // A join into this collection from ANY repository carries the same tenant predicate.

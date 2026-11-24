@@ -103,6 +103,11 @@ describe('cross-tenant bypass reaches every operation', () => {
     await expect(repo.findAll({})).rejects.toThrow(MISSING_TENANT);
   });
 
+  it('the refusal is a 400 with a closed code, so a request naming no tenant is a client error, not a 500', async () => {
+    const err = await repo.getAll({}).catch((e: unknown) => e);
+    expect(err).toMatchObject({ status: 400, code: 'TENANT_CONTEXT_MISSING', meta: { op: 'getAll', contextKey: 'organizationId' } });
+  });
+
   describe('reads', () => {
     it('getById', async () => {
       expect((await repo.getById(String(b._id), BYPASS))?.name).toBe('B');

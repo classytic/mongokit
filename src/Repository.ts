@@ -48,6 +48,8 @@ import type {
   ArchiveResult,
   ArchiveSink,
   ChangeEvent,
+  FacetCountsRequest,
+  FacetCountsResult,
   FilterInput,
   KeysetAggPaginationResult,
   QueryOptions as RcQueryOptions,
@@ -3713,6 +3715,43 @@ export class Repository<TDoc = unknown> extends RepositoryBase {
       );
       return { rows, plan };
     });
+  }
+
+  /**
+   * Counts per distinct value of each facet field: one `aggregate()` per facet, run
+   * concurrently, so each read passes the same hooks (tenant, soft-delete), time bounds and join
+   * scope as `aggregate`, with `search` merged exactly as `getAll` merges it. Reads `limit + 1`
+   * buckets to report truncation. Pinned in `tests/facet-counts.test.ts`.
+   */
+  async facetCounts(
+    req: FacetCountsRequest,
+    options: RcQueryOptions & AggregateCallOptions = {},
+  ): Promise<FacetCountsResult> {
+    if (!Number.isInteger(req.limit) || req.limit < 1) {
+      throw createError(400, `facetCounts: limit must be a positive integer (got ${req.limit})`);
+    }
+    const entries = await Promise.all(
+      req.facets.map(async ({ field, filter }) => {
+        const base = compileFilterToMongo(filter ?? {}) as Record<string, unknown>;
+        const { rows } = await this.aggregate(
+          {
+            filter: this._buildSearchQuery(base, req.search),
+            groupBy: field,
+            measures: { count: { op: 'count' } },
+            sort: { count: -1, [field]: 1 },
+            limit: req.limit + 1,
+            ...(req.executionHints ? { executionHints: req.executionHints } : {}),
+          },
+          options,
+        );
+        const buckets = rows.slice(0, req.limit).map((row) => ({
+          value: row[field] ?? null,
+          count: Number(row.count),
+        }));
+        return [field, { buckets, truncated: rows.length > req.limit }] as const;
+      }),
+    );
+    return Object.fromEntries(entries);
   }
 
   /**

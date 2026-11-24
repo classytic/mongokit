@@ -14,6 +14,11 @@ adhering to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Current Line
 
+### Unreleased
+
+- `Repository.facetCounts(req, options)` (repo-core `StandardRepo.facetCounts`): counts per distinct value of each facet field, one `aggregate()` per facet under the same hooks, time bounds and `search` as `getAll`; `limit` caps the buckets and `truncated` says so. Needs repo-core with the facet types. Pinned in `tests/facet-counts.test.ts`.
+- `multiTenantPlugin`: a call with no tenant in context throws an `HttpError` (400, `code: 'TENANT_CONTEXT_MISSING'`, `meta: { op, contextKey }`) instead of a plain `Error`, so a request that names no organization answers 400 instead of 500; the message is unchanged. A consumer that matched the message keeps working; prefer the code. Pinned in `tests/cross-tenant-bypass-matrix.test.ts`.
+
 ### 3.46.0 — 2026-11-08
 
 #### Added: `unique-indexes-tenant-prefixed`, a shared sharding-readiness check in `kernel-conformance`
