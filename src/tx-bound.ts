@@ -69,6 +69,7 @@ const SESSION_OPTIONS_INDEX: Readonly<Record<string, number>> = Object.freeze({
 
   // ── Mongokit-specific CRUD ──────────────────────────────────────────
   aggregate: 1, // (pipeline, options?)
+  facetCounts: 1, // (req, options?)
   aggregatePaginate: 0, // (options?)
   aggregatePipeline: 1, // (pipeline, options?)
   aggregatePipelinePaginate: 0, // (options?)

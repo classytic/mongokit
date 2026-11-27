@@ -14,9 +14,11 @@ adhering to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Current Line
 
-### Unreleased
+### 3.47.0 — 2026-11-27
 
+- A transaction-bound repository (`repo.withTransaction`/`bind`) now carries its session into `facetCounts`; the verb was missing from the session-options map.
 - `Repository.facetCounts(req, options)` (repo-core `StandardRepo.facetCounts`): counts per distinct value of each facet field, one `aggregate()` per facet under the same hooks, time bounds and `search` as `getAll`; `limit` caps the buckets and `truncated` says so. Needs repo-core with the facet types. Pinned in `tests/facet-counts.test.ts`.
+- Peers raised to the latest published: `@classytic/repo-core >=0.39.0` (the facet types), `mongoose >=9.13.1` (driver 7.9). Dev driver `mongodb ~7.9.1`.
 - `multiTenantPlugin`: a call with no tenant in context throws an `HttpError` (400, `code: 'TENANT_CONTEXT_MISSING'`, `meta: { op, contextKey }`) instead of a plain `Error`, so a request that names no organization answers 400 instead of 500; the message is unchanged. A consumer that matched the message keeps working; prefer the code. Pinned in `tests/cross-tenant-bypass-matrix.test.ts`.
 
 ### 3.46.0 — 2026-11-08

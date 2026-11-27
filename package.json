@@ -1,6 +1,6 @@
 {
   "name": "@classytic/mongokit",
-  "version": "3.46.0",
+  "version": "3.47.0",
   "description": "Production-grade MongoDB repositories - smart pagination, events, and plugins. Built on @classytic/repo-core.",
   "type": "module",
   "sideEffects": false,
@@ -152,9 +152,9 @@
   },
   "homepage": "https://github.com/classytic/mongokit#readme",
   "peerDependencies": {
-    "@classytic/repo-core": ">=0.38.0",
+    "@classytic/repo-core": ">=0.39.0",
     "mongodb-memory-server": ">=11.3.0",
-    "mongoose": ">=9.12.0"
+    "mongoose": ">=9.13.1"
   },
   "peerDependenciesMeta": {
     "mongodb-memory-server": {
@@ -206,7 +206,7 @@
     "@better-auth/mongo-adapter": "^1.7.18",
     "@biomejs/biome": "^2.6.5",
     "@classytic/dev-tools": "^0.2.1",
-    "@classytic/repo-core": "^0.38.0",
+    "@classytic/repo-core": "^0.39.0",
     "@types/node": "^26.6.6",
     "@vitest/coverage-v8": "^5.1.0",
     "ajv": "^8.20.0",
@@ -215,9 +215,9 @@
     "dotenv": "^18.0.9",
     "fast-check": "^4.10.2",
     "knip": "^6.44.1",
-    "mongodb": "~7.8.0",
+    "mongodb": "~7.9.1",
     "mongodb-memory-server": "^11.3.0",
-    "mongoose": "^9.12.0",
+    "mongoose": "^9.13.1",
     "publint": "^0.3.25",
     "ts-api": "npm:typescript@~5.9.3",
     "tsdown": "^0.23.5",
