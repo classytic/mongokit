@@ -329,6 +329,20 @@ describe('MongooseAdapter', () => {
         configureLogger({ warn: console.warn.bind(console) });
       }
     });
+
+    it('throws, never warns, for a field rule on a nested path (repo-core NestedFieldRuleError)', () => {
+      const adapter = new MongooseAdapter<IPost>({
+        model: PostModel,
+        repository: new Repository<IPost>(PostModel),
+      });
+      expect(() =>
+        adapter.generateSchemas({ fieldRules: { 'tags.label': { systemManaged: true } } }),
+      ).toThrow(expect.objectContaining({ code: 'repo_core.field_rule.nested_path' }));
+      // Read-side flags on a nested path stay valid.
+      expect(
+        adapter.generateSchemas({ fieldRules: { 'meta.secret': { hidden: true } } }),
+      ).not.toBeNull();
+    });
   });
 
   // ─── validate (default no-op) ──────────────────────────────────────

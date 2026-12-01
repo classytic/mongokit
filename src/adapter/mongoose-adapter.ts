@@ -374,6 +374,9 @@ export class MongooseAdapter<TDoc = unknown, TModelDoc = unknown> implements Dat
       mergeFieldRuleConstraints(generated, schemaOptions);
       return generated;
     } catch (err) {
+      // A field rule no consumer can apply (repo-core `NestedFieldRuleError`) is a configuration
+      // error: skipping the schema would also drop the body validation it sat beside.
+      if ((err as { code?: string } | null)?.code === 'repo_core.field_rule.nested_path') throw err;
       // Schema generation is best-effort — never bubble up to the host's
       // request path — but a silent failure leaves consumers staring at
       // a missing resource in OpenAPI with no diagnostic. Emit a `warn`
