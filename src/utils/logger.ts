@@ -50,6 +50,32 @@ export function warn(message: string, ...args: unknown[]): void {
   current.warn(message, ...args);
 }
 
+/** Most distinct keys {@link warnOnce} remembers; past it the oldest key is forgotten. */
+export const WARN_ONCE_CAP = 1000;
+
+const warnedKeys = new Set<string>();
+
+/**
+ * Emit a warning once per `key` per process. For a hint a hot path would otherwise
+ * repeat on every call (a missing index, a downgraded strategy): the key names the
+ * call shape, never a value. Bounded: a Set keeps insertion order, so the oldest key
+ * is evicted first and may warn again.
+ */
+export function warnOnce(key: string, message: string, ...args: unknown[]): void {
+  if (warnedKeys.has(key)) return;
+  if (warnedKeys.size >= WARN_ONCE_CAP) {
+    const oldest = warnedKeys.values().next().value;
+    if (oldest !== undefined) warnedKeys.delete(oldest);
+  }
+  warnedKeys.add(key);
+  current.warn(message, ...args);
+}
+
+/** Forget every {@link warnOnce} key. For tests. */
+export function resetWarnOnce(): void {
+  warnedKeys.clear();
+}
+
 /** Emit debug info — only visible when debug is enabled */
 export function debug(message: string, ...args: unknown[]): void {
   current.debug(message, ...args);

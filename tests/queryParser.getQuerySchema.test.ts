@@ -51,7 +51,7 @@ describe('QueryParser - getQuerySchema()', () => {
         minimum: 1,
       });
       expect(schema.properties.limit.maximum).toBeUndefined();
-      expect(String(schema.properties.limit.description)).toContain('1000');
+      expect(String(schema.properties.limit.description)).toContain('100');
     });
 
     it('should include sort parameter', () => {

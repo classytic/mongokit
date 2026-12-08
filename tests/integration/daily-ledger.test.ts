@@ -236,7 +236,7 @@ describe('createMongoDailyLedger', () => {
   });
 });
 
-describe('createMongoLockAdapter — nowFn', () => {
+describe('createMongoLockAdapter — now', () => {
   beforeAll(async () => {
     await connectDB();
   });
@@ -251,7 +251,7 @@ describe('createMongoLockAdapter — nowFn', () => {
     const lock = createMongoLockAdapter({
       collectionName: 'lock_test_clock',
       modelName: 'MongoLockClockTest',
-      nowFn: () => clock,
+      now: () => clock.getTime(),
     });
     expect(await lock.tryAcquire('job', 'A', 5_000)).toBe(true);
     expect((await lock.inspect('job'))?.expiresAt.getTime()).toBe(B0.getTime() + 5_000);

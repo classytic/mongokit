@@ -51,6 +51,7 @@
  */
 
 import mongoose, { type ClientSession, type Connection } from 'mongoose';
+import { collectionExists } from '../indexes/collection-exists.js';
 import type { ObjectId } from '../types/core.js';
 import type { Plugin, RepositoryContext, RepositoryInstance } from '../types/repository.js';
 import { warn } from '../utils/logger.js';
@@ -774,11 +775,15 @@ export async function ensureAuditTrailReady(
     options.ttlDays,
     'reuse-existing',
   );
-  try {
-    await model.createCollection();
-  } catch (err) {
-    // Already exists — fine; anything else is a real boot problem.
-    if ((err as { codeName?: string }).codeName !== 'NamespaceExists') throw err;
+  // Listed first: a createCollection that fails NamespaceExists closes the connection on Firestore.
+  const exists = await collectionExists(model.db, model.collection.collectionName);
+  if (exists !== true) {
+    try {
+      await model.createCollection();
+    } catch (err) {
+      // Created concurrently — fine; anything else is a real boot problem.
+      if ((err as { codeName?: string }).codeName !== 'NamespaceExists') throw err;
+    }
   }
   await model.init();
 }

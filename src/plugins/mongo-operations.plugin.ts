@@ -9,6 +9,7 @@ import * as createActions from '../actions/create.js';
 import type { ObjectId } from '../types/core.js';
 import type { Plugin, RepositoryInstance } from '../types/repository.js';
 import { createError } from '../utils/error.js';
+import { refuseIfVersion } from '../utils/if-version.js';
 
 /**
  * MongoDB operations plugin
@@ -80,7 +81,11 @@ export function mongoOperationsPlugin(): Plugin {
           data: Record<string, unknown>,
           options: Record<string, unknown> = {},
         ) {
-          return createActions.upsert(this.Model, query, data, options);
+          refuseIfVersion('upsert', options);
+          const result = await createActions.upsert(this.Model, query, data, options);
+          // A hook-less write: the unit's identity map cannot know which row changed.
+          (this.identityMap as { evictAll?: () => void } | undefined)?.evictAll?.();
+          return result;
         },
       );
 

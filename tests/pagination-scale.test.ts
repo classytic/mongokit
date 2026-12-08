@@ -606,10 +606,11 @@ describe('Pagination at Scale', () => {
       it('accepts mixed directions in a compound sort', () => {
         // `{ priority: -1, createdAt: 1 }` is an ESR-shaped compound index.
         // Rejecting it forced callers onto offset `skip(n)`.
+        // The tiebreaker takes the LAST key's direction, as the offset path does.
         expect(validateKeysetSort({ priority: -1, createdAt: 1 })).toEqual({
           priority: -1,
           createdAt: 1,
-          _id: -1,
+          _id: 1,
         });
       });
     });

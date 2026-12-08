@@ -7,6 +7,7 @@ import type { ClientSession } from 'mongoose';
 import type { ObjectId } from '../types/core.js';
 import type { Plugin, RepositoryInstance } from '../types/repository.js';
 import { createError } from '../utils/error.js';
+import { refuseIfVersion } from '../utils/if-version.js';
 
 /**
  * Subdocument plugin for managing nested arrays
@@ -95,6 +96,7 @@ export function subdocumentPlugin(): Plugin {
           updateData: Record<string, unknown>,
           options: { session?: unknown } = {},
         ) {
+          refuseIfVersion('updateSubdocument', options);
           return this._executeQuery(async (Model: typeof this.Model) => {
             const query = { _id: parentId, [`${arrayPath}._id`]: subId };
             const update = { $set: { [`${arrayPath}.$`]: { ...updateData, _id: subId } } };
@@ -105,6 +107,8 @@ export function subdocumentPlugin(): Plugin {
               session: options.session as ClientSession | undefined,
             }).exec();
 
+            // A hook-less write: the unit's identity map cannot know which row changed.
+            (this.identityMap as { evictAll?: () => void } | undefined)?.evictAll?.();
             if (!result) throw createError(404, 'Parent or subdocument not found');
             return result;
           });

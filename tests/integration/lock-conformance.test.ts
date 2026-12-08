@@ -25,10 +25,12 @@ describe('createMongoLockAdapter — conformance', () => {
   });
 
   runLockAdapterConformance({
-    createAdapter: () =>
+    // Leases lapse on the suite's clock, never on a sleep.
+    createAdapter: (clock) =>
       createMongoLockAdapter({
         collectionName: 'lock_conformance',
         modelName: 'MongoLockConformance',
+        now: clock.now,
       }),
     async beforeEach() {
       // Drop residual locks between scenarios so "first acquire"

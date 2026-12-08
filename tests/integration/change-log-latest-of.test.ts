@@ -5,7 +5,7 @@
  * staged collections itself.
  */
 import mongoose from 'mongoose';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createChangeLogModels, createChangeLogStore } from '../../src/sync/index.js';
 import { withTransaction } from '../../src/transaction.js';
 import { connectDB } from '../setup.js';
@@ -120,6 +120,25 @@ for (const sequencing of ['in-transaction', 'deferred'] as const) {
         const numbered = await store.latestOf('record', 'a');
         expect(numbered).toMatchObject({ version: 3 });
         expect(numbered?.cursor).not.toBe('');
+      });
+
+      it('is ONE database command once the feed has numbered anything, staged or not', async () => {
+        const { models, store } = await fresh();
+        await store.append(change('a', 1));
+        await store.stage(change('b', 1));
+        const calls = [
+          vi.spyOn(models.counter, 'aggregate'),
+          vi.spyOn(models.entries, 'findOne'),
+          vi.spyOn(models.pending!, 'findOne'),
+        ];
+        try {
+          expect(await store.latestOf('record', 'a')).toMatchObject({ version: 1 });
+          expect(await store.latestOf('record', 'b')).toMatchObject({ version: 1, cursor: '' });
+          expect(await store.latestOf('record', 'none')).toBeNull();
+          expect(calls.map((c) => c.mock.calls.length)).toEqual([3, 0, 0]);
+        } finally {
+          for (const c of calls) c.mockRestore();
+        }
       });
     }
   });

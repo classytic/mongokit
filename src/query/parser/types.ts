@@ -125,7 +125,7 @@ export interface QueryParserOptions {
   maxSearchLength?: number;
   /** Maximum allowed filter depth (default: 10) */
   maxFilterDepth?: number;
-  /** Maximum allowed limit value (default: 1000) */
+  /** Page-size cap (default: `DEFAULT_MAX_LIMIT`, 100, the repository's default too). A larger `limit` is clamped; the page's `limit` reports the clamped value. */
   maxLimit?: number;
   /** Additional operators to block */
   additionalDangerousOperators?: string[];

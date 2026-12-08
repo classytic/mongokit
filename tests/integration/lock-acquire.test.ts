@@ -18,7 +18,7 @@ function clocked(collectionName: string) {
   const lock = createMongoLockAdapter({
     collectionName,
     modelName: collectionName,
-    nowFn: () => new Date(at),
+    now: () => at,
   });
   return {
     lock,
@@ -131,7 +131,7 @@ describe('createMongoLockAdapter().acquire', () => {
     const lock = createMongoLockAdapter({
       collectionName: 'lock_acq_default',
       defaultLeaseMs: 7_000,
-      nowFn: () => new Date(BASE),
+      now: () => BASE,
     });
     const got = await lock.acquire('room', A, 0);
     expect(got.expiresAt.getTime()).toBe(BASE + 7_000);

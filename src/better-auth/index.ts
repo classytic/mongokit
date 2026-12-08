@@ -124,6 +124,7 @@ import {
 } from '@classytic/repo-core/better-auth';
 import { asReadOnlyRepo } from '@classytic/repo-core/repository';
 import { createMongooseAdapter } from '../adapter/index.js';
+import { type CollectionLister, collectionExists } from '../indexes/collection-exists.js';
 import { Repository } from '../Repository.js';
 
 // Re-export the registry types so callers don't need a second import line.
@@ -525,170 +526,127 @@ export async function createBetterAuthOverlay<TDoc = Record<string, unknown>>(
 }
 
 // ============================================================================
-// clearActiveOrganizationFromSessions — org-delete / member-removal integrity
+// Better Auth indexes — declared through Better Auth's schema; TTLs beside it
 // ============================================================================
 
-/**
- * Minimal structural surface for the one write we need. Satisfied by BOTH a
- * native MongoDB `Collection` (`db.collection('session')`) and a Mongoose
- * `Model` — so the host passes whichever it has, and mongokit keeps mongoose +
- * the mongodb driver as peer deps with zero runtime import.
- */
-/**
- * Ensure the TTL index that reaps expired Better Auth sessions.
- *
- * BA stamps `expiresAt` on every session (tunable via `session.expiresIn`,
- * default 7 days) but its mongo adapter creates NO index for it, and nothing
- * else sweeps the collection — so `session` grows without bound on the hottest
- * auth table. Measured on two live deployments before this existed: 568 rows
- * (233 expired) and 909 rows of which EVERY ONE was expired, the oldest five
- * months old.
- *
- * It lives here rather than in a host or a spine module because this kit is
- * what knows Better Auth's collection names — a host-side fix only protects
- * that host, and every other consumer keeps leaking.
- *
- * `expireAfterSeconds: 0` means "delete once `expiresAt` has passed", so
- * mongo's background task keeps the collection bounded with no application
- * code. Idempotent — re-creating an existing index is a no-op.
- *
- * NOT called automatically by {@link registerBetterAuthStubs}: that function is
- * synchronous and writes nothing to the database, and silently issuing DDL from
- * a model-registration helper would be a surprise. Call this once at boot.
- *
- * @returns `true` when an index was created or already present, `false` when
- *          the attempt failed (logged by the caller, never thrown — a missing
- *          TTL degrades storage, and refusing to boot over it is worse).
- */
-export async function ensureBetterAuthSessionTtl(
-  connection: {
-    collection(name: string): {
-      createIndex(keys: Record<string, 1>, opts: Record<string, unknown>): Promise<unknown>;
-    };
-  },
-  options: { collection?: string; indexName?: string } = {},
-): Promise<boolean> {
-  const name = options.collection ?? 'session';
-  try {
-    await connection
-      .collection(name)
-      .createIndex(
-        { expiresAt: 1 },
-        { expireAfterSeconds: 0, name: options.indexName ?? 'ttl_session_expiresAt' },
-      );
-    return true;
-  } catch {
-    return false;
+const MAX_INDEX_NAME_BYTES = 63;
+
+function utf8Length(value: string): number {
+  return new TextEncoder().encode(value).length;
+}
+
+function truncateUtf8(value: string, maxBytes: number): string {
+  let result = '';
+  let bytes = 0;
+  for (const character of value) {
+    const size = utf8Length(character);
+    if (bytes + size > maxBytes) break;
+    result += character;
+    bytes += size;
   }
+  return result;
 }
 
-// ============================================================================
-// ensureBetterAuthIndexes — the full index set, not just the session TTL
-// ============================================================================
+function stableIndexNameHash(value: string): string {
+  let hash = 2166136261;
+  for (let i = 0; i < value.length; i++) {
+    hash ^= value.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0');
+}
 
 /**
- * One declared index on a Better Auth collection.
- *
- * `unique` is a REQUEST, not a guarantee: {@link ensureBetterAuthIndexes}
- * downgrades to a non-unique index when existing rows already violate it,
- * because failing a boot over historical duplicates is worse than running with
- * a plain lookup index and reporting the degradation.
+ * Better Auth's index-name rule (`@better-auth/core` `getDatabaseIndexName`):
+ * `${table}_${fields}_${uidx|idx}`, hashed past 63 bytes. Pinned against Better Auth's
+ * own function in `tests/integration/better-auth-indexes.test.ts`.
  */
-export interface BetterAuthIndexSpec {
-  /** Canonical collection name (`'user'`, `'session'`, ...). */
-  collection: string;
-  keys: Record<string, 1 | -1>;
-  name: string;
+export function betterAuthIndexName(
+  table: string,
+  fields: readonly string[],
+  unique = false,
+): string {
+  const kind = unique ? 'uidx' : 'idx';
+  const generated = `${table}_${fields.join('_')}_${kind}`;
+  if (utf8Length(generated) <= MAX_INDEX_NAME_BYTES) return generated;
+  const suffix = `_${stableIndexNameHash(generated)}_${kind}`;
+  return `${truncateUtf8(generated.slice(0, -kind.length - 1), MAX_INDEX_NAME_BYTES - utf8Length(suffix))}${suffix}`;
+}
+
+/** A table-level index in Better Auth's schema shape (`DBTableIndex` in `@better-auth/core`). */
+export interface BetterAuthTableIndex {
+  fields: readonly [string, ...string[]];
   unique?: boolean;
-  /** Present on self-expiring rows; always paired with `expireAfterSeconds: 0`. */
-  ttl?: boolean;
 }
 
 /**
- * The indexes Better Auth's own queries need, which its mongo adapter does NOT
- * create. Grouped by the plugin that owns the collection so a host only pays
- * for what it enabled.
- *
- * Every entry below backs a query BA runs on a hot path:
- *   - `session.token`   — read on EVERY authenticated request
- *   - `user.email`      — read on every sign-in / sign-up, and must be unique
- *   - `account.(providerId|issuer, accountId)` — the credential lookup at sign-in
- *   - `member.(organizationId, userId)` — the membership check on org-scoped requests
- * Without them each of those is a collection scan, and `email` / `slug` /
- * `token` have no uniqueness guarantee at all.
- *
- * TTL entries (`expiresAt`) additionally keep the collection BOUNDED — see
- * {@link ensureBetterAuthSessionTtl} for the measurements that motivated it.
+ * Lookups Better Auth runs that its own schema declares no index for, by the plugin that owns
+ * the table. Fields are LOGICAL names; Better Auth resolves `fieldName` overrides and names the index.
+ *   - `account (providerId, accountId)`: the credential lookup at sign-in
+ *   - `member (organizationId, userId)`: the membership check; one row per user per organization
+ *   - `teamMember (teamId, userId)`: the team membership check
  */
-export const BA_INDEXES_BY_PLUGIN: Record<string, readonly BetterAuthIndexSpec[]> = {
-  core: [
-    { collection: 'user', keys: { email: 1 }, name: 'ba_user_email', unique: true },
-    { collection: 'session', keys: { token: 1 }, name: 'ba_session_token', unique: true },
-    { collection: 'session', keys: { userId: 1 }, name: 'ba_session_userId' },
-    { collection: 'session', keys: { expiresAt: 1 }, name: 'ttl_session_expiresAt', ttl: true },
-    { collection: 'account', keys: { userId: 1 }, name: 'ba_account_userId' },
-    // 1.6 shape (providerId) and 1.7 shape (issuer) both kept: a host mid-upgrade
-    // queries by one or the other, and an unused index costs only writes.
-    {
-      collection: 'account',
-      keys: { providerId: 1, accountId: 1 },
-      name: 'ba_account_provider_accountId',
-    },
-    {
-      collection: 'account',
-      keys: { issuer: 1, accountId: 1 },
-      name: 'ba_account_issuer_accountId',
-    },
-    { collection: 'verification', keys: { identifier: 1 }, name: 'ba_verification_identifier' },
-    {
-      collection: 'verification',
-      keys: { expiresAt: 1 },
-      name: 'ttl_verification_expiresAt',
-      ttl: true,
-    },
-  ],
-  organization: [
-    { collection: 'organization', keys: { slug: 1 }, name: 'ba_organization_slug', unique: true },
-    {
-      collection: 'member',
-      keys: { organizationId: 1, userId: 1 },
-      name: 'ba_member_org_user',
-      unique: true,
-    },
-    { collection: 'member', keys: { userId: 1 }, name: 'ba_member_userId' },
-    { collection: 'invitation', keys: { organizationId: 1 }, name: 'ba_invitation_org' },
-    { collection: 'invitation', keys: { email: 1 }, name: 'ba_invitation_email' },
-    {
-      collection: 'invitation',
-      keys: { expiresAt: 1 },
-      name: 'ttl_invitation_expiresAt',
-      ttl: true,
-    },
-  ],
-  'organization-teams': [
-    { collection: 'team', keys: { organizationId: 1 }, name: 'ba_team_org' },
-    { collection: 'teamMember', keys: { teamId: 1, userId: 1 }, name: 'ba_teamMember_team_user' },
-  ],
-  twoFactor: [{ collection: 'twoFactor', keys: { userId: 1 }, name: 'ba_twoFactor_userId' }],
-  deviceAuthorization: [
-    // `deviceCode` and `userCode` are NOT listed: the device-authorization plugin declares them as unique
-    // table-level indexes and Better Auth's mongo adapter creates them itself on first use. Declaring the
-    // same keys here under another name only produced a second, redundant (and non-unique) index.
-    {
-      collection: 'deviceCode',
-      keys: { expiresAt: 1 },
-      name: 'ttl_deviceCode_expiresAt',
-      ttl: true,
-    },
-  ],
+export const BA_SCHEMA_INDEXES_BY_PLUGIN: Readonly<
+  Record<string, Readonly<Record<string, readonly BetterAuthTableIndex[]>>>
+> = {
+  core: { account: [{ fields: ['providerId', 'accountId'] }] },
+  organization: { member: [{ fields: ['organizationId', 'userId'], unique: true }] },
+  'organization-teams': { teamMember: [{ fields: ['teamId', 'userId'] }] },
 };
 
-/** Outcome of one declared index. */
+/** The plugin object {@link betterAuthIndexPlugin} returns; structurally a Better Auth plugin. */
+export interface BetterAuthIndexPlugin {
+  id: 'mongokit-indexes';
+  schema: Record<
+    string,
+    { fields: Record<string, never>; indexes: readonly BetterAuthTableIndex[] }
+  >;
+}
+
+/**
+ * A Better Auth plugin that adds {@link BA_SCHEMA_INDEXES_BY_PLUGIN} to Better Auth's schema, so
+ * Better Auth itself creates and names those indexes (its mongo adapter on first write, its
+ * migrations on SQL). List it BEFORE the plugins that own the tables: Better Auth takes a plugin
+ * table's `modelName` from the last plugin that declares the table.
+ */
+export function betterAuthIndexPlugin(
+  options: { plugins?: BetterAuthPluginKey[] } = {},
+): BetterAuthIndexPlugin {
+  const schema: BetterAuthIndexPlugin['schema'] = {};
+  for (const key of ['core', ...(options.plugins ?? [])]) {
+    for (const [table, indexes] of Object.entries(BA_SCHEMA_INDEXES_BY_PLUGIN[key] ?? {})) {
+      schema[table] = { fields: {}, indexes: [...(schema[table]?.indexes ?? []), ...indexes] };
+    }
+  }
+  return { id: 'mongokit-indexes', schema };
+}
+
+// ============================================================================
+// ensureBetterAuthIndexes — the TTL reapers Better Auth's schema cannot declare
+// ============================================================================
+
+/**
+ * Collections whose rows expire, by the plugin that owns them. Each gets a TTL index on
+ * `expiresAt` from {@link ensureBetterAuthIndexes}: Better Auth's `DBTableIndex` carries only
+ * `fields`, `name` and `unique` (`packages/core/src/db/type.ts`), so its schema cannot declare
+ * `expireAfterSeconds`, and nothing else reaps these rows.
+ */
+export const BA_TTL_COLLECTIONS_BY_PLUGIN: Readonly<Record<string, readonly string[]>> = {
+  core: ['session', 'verification'],
+  organization: ['invitation'],
+  deviceAuthorization: ['deviceCode'],
+};
+
+/** Outcome of one TTL index. `exists` names the index already serving it, under any name. */
 export interface BetterAuthIndexResult {
   collection: string;
   name: string;
-  status: 'created' | 'degraded' | 'failed';
-  /** Set on `degraded` (unique dropped) and `failed`. */
+  status: 'created' | 'exists' | 'degraded' | 'failed' | 'blocked';
+  /**
+   * Set on `degraded` (an index on the same key with other options holds the slot), `failed`, and
+   * `blocked` (an index under another name makes Better Auth's own index, and the write that
+   * creates it, fail; a host refuses boot on it).
+   */
   reason?: string;
 }
 
@@ -701,91 +659,225 @@ export interface EnsureBetterAuthIndexesOptions {
   modelOverrides?: Partial<Record<string, string>>;
   /** Canonical collection names to skip entirely. */
   exclude?: string[];
-}
-
-export interface IndexCreator {
-  collection(name: string): {
-    createIndex(keys: Record<string, 1 | -1>, opts: Record<string, unknown>): Promise<unknown>;
-  };
+  /**
+   * Better Auth's `rateLimit.storage`. `'database'` ensures `{ lastRequest: 1 }` on the `rateLimit` collection, the
+   * key its window sweep reads; an equivalent index under another name is accepted.
+   */
+  rateLimitStorage?: 'database';
 }
 
 /**
- * Create every index Better Auth's queries need. Idempotent, never throws.
+ * The collection surface the TTL ensure needs; a mongoose `Connection` or a driver `Db` fits.
+ * `listCollections` lets a collection that does not exist yet skip `listIndexes`, which fails on it.
+ */
+export interface IndexCreator extends CollectionLister {
+  collection(name: string): {
+    createIndex(keys: Record<string, 1 | -1>, opts: Record<string, unknown>): Promise<unknown>;
+    listIndexes(): { toArray(): Promise<Array<Record<string, unknown>>> };
+  };
+}
+
+/** Key spec in its declared order, numbers normalised: `{a:1,b:-1}` and `{b:-1,a:1}` differ. */
+function keySignature(key: unknown): string {
+  if (!key || typeof key !== 'object') return '';
+  return Object.entries(key as Record<string, unknown>)
+    .map(([k, v]) => `${k}:${Number(v)}`)
+    .join(',');
+}
+
+/** Live indexes of `target`; none for a collection that does not exist (listed first, never by a failing `listIndexes`). */
+async function listIndexesOf(
+  connection: IndexCreator,
+  target: string,
+): Promise<Array<Record<string, unknown>>> {
+  if ((await collectionExists(connection, target)) === false) return [];
+  try {
+    return await connection.collection(target).listIndexes().toArray();
+  } catch {
+    // A collection that does not exist yet has no indexes; any other failure resurfaces on createIndex.
+    return [];
+  }
+}
+
+/** Ensure one `expiresAt` TTL index, accepting an equivalent index under any name. */
+async function ensureTtlIndex(
+  connection: IndexCreator,
+  target: string,
+): Promise<BetterAuthIndexResult> {
+  const keys = { expiresAt: 1 as const };
+  const name = betterAuthIndexName(target, ['expiresAt']);
+  const collection = connection.collection(target);
+  const existing = await listIndexesOf(connection, target);
+  const sameKey = existing.filter((ix) => keySignature(ix.key) === keySignature(keys));
+  const serving = sameKey.find(
+    (ix) => ix.expireAfterSeconds === 0 && ix.partialFilterExpression === undefined,
+  );
+  if (serving) return { collection: target, name: String(serving.name), status: 'exists' };
+  if (sameKey.length > 0) {
+    return {
+      collection: target,
+      name,
+      status: 'degraded',
+      reason:
+        `index ${sameKey.map((ix) => `"${String(ix.name)}"`).join(', ')} on { expiresAt: 1 } is not ` +
+        '`expireAfterSeconds: 0`, so expired rows are not reaped; recreate it as that TTL index',
+    };
+  }
+  const clash = existing.find((ix) => ix.name === name);
+  if (clash) {
+    return {
+      collection: target,
+      name,
+      status: 'failed',
+      reason: `an index named "${name}" exists on another key (${keySignature(clash.key)})`,
+    };
+  }
+  try {
+    await collection.createIndex(keys, { name, expireAfterSeconds: 0 });
+    return { collection: target, name, status: 'created' };
+  } catch (err) {
+    return {
+      collection: target,
+      name,
+      status: 'failed',
+      reason: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+/** Ensure a plain ascending index on one field, named by Better Auth's rule, accepting an equivalent one under any name. */
+async function ensureLookupIndex(
+  connection: IndexCreator,
+  target: string,
+  field: string,
+): Promise<BetterAuthIndexResult> {
+  const keys = { [field]: 1 as const };
+  const name = betterAuthIndexName(target, [field]);
+  const collection = connection.collection(target);
+  const existing = await listIndexesOf(connection, target);
+  const serving = existing.find(
+    (ix) => keySignature(ix.key) === keySignature(keys) && ix.partialFilterExpression === undefined,
+  );
+  if (serving) return { collection: target, name: String(serving.name), status: 'exists' };
+  const clash = existing.find((ix) => ix.name === name);
+  if (clash) {
+    return {
+      collection: target,
+      name,
+      status: 'failed',
+      reason: `an index named "${name}" exists on another key (${keySignature(clash.key)})`,
+    };
+  }
+  try {
+    await collection.createIndex(keys, { name });
+    return { collection: target, name, status: 'created' };
+  } catch (err) {
+    return {
+      collection: target,
+      name,
+      status: 'failed',
+      reason: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+/**
+ * Ensure the `expiresAt` TTL index on every self-expiring Better Auth collection
+ * ({@link BA_TTL_COLLECTIONS_BY_PLUGIN}), named by Better Auth's rule. Idempotent, never throws.
  *
- * BA's mongo adapter creates NO indexes — not even on `session.token`, which is
- * read on every authenticated request, nor a unique one on `user.email`. On a
- * small database nobody notices; the cost arrives as a full collection scan per
- * login once the tables grow, and until then nothing stops a duplicate email.
- *
- * This lives in the kit rather than a host for the same reason
- * {@link ensureBetterAuthSessionTtl} does: the kit is what knows BA's collection
- * names, so fixing it here protects every consumer instead of one host.
- *
- * **Uniqueness degrades rather than fails.** A `unique: true` spec is retried
- * without uniqueness when the collection already holds violating rows, and
- * reported as `degraded` — a boot must not die because historical data has a
- * duplicate. Inspect the returned report to find those.
- *
- * Call once at boot, after the connection is live. Safe to call again.
+ * Every other Better Auth index is Better Auth's to create: its schema declares them and its
+ * mongo adapter builds them; {@link betterAuthIndexPlugin} adds the lookups that schema lacks.
+ * An existing TTL index on the same key under any name is `exists`; one on the same key with
+ * other options is `degraded` and left in place. Call once at boot, after the connection is live.
  */
 export async function ensureBetterAuthIndexes(
   connection: IndexCreator,
   options: EnsureBetterAuthIndexesOptions = {},
 ): Promise<BetterAuthIndexResult[]> {
-  const plugins = options.plugins ?? [];
   const excluded = new Set(options.exclude ?? []);
-  const keys: string[] = ['core', ...plugins];
-
   const resolveName = (canonical: string): string => {
     const overridden = options.modelOverrides?.[canonical] ?? canonical;
     return options.usePlural ? pluralizeBetterAuthCollection(overridden) : overridden;
   };
-
-  const specs: BetterAuthIndexSpec[] = [];
-  const seen = new Set<string>();
-  for (const key of keys) {
-    for (const spec of BA_INDEXES_BY_PLUGIN[key] ?? []) {
-      if (excluded.has(spec.collection)) continue;
-      // A plugin alias (oauthProvider/mcp) can repeat a spec — dedupe by name.
-      const id = `${spec.collection}.${spec.name}`;
-      if (seen.has(id)) continue;
-      seen.add(id);
-      specs.push(spec);
+  const collections = new Set<string>();
+  for (const key of ['core', ...(options.plugins ?? [])]) {
+    for (const collection of BA_TTL_COLLECTIONS_BY_PLUGIN[key] ?? []) {
+      if (!excluded.has(collection)) collections.add(collection);
     }
   }
-
   const results: BetterAuthIndexResult[] = [];
-  for (const spec of specs) {
-    const target = resolveName(spec.collection);
-    const base: Record<string, unknown> = { name: spec.name };
-    if (spec.ttl) base.expireAfterSeconds = 0;
-    try {
-      await connection
-        .collection(target)
-        .createIndex(spec.keys, { ...base, ...(spec.unique ? { unique: true } : {}) });
-      results.push({ collection: target, name: spec.name, status: 'created' });
-    } catch (err) {
-      const reason = err instanceof Error ? err.message : String(err);
-      if (!spec.unique) {
-        results.push({ collection: target, name: spec.name, status: 'failed', reason });
-        continue;
-      }
-      // Existing duplicates block the unique build — keep the lookup index.
-      try {
-        await connection.collection(target).createIndex(spec.keys, base);
-        results.push({ collection: target, name: spec.name, status: 'degraded', reason });
-      } catch (err2) {
-        results.push({
-          collection: target,
-          name: spec.name,
-          status: 'failed',
-          reason: err2 instanceof Error ? err2.message : String(err2),
-        });
+  for (const collection of collections) {
+    results.push(await ensureTtlIndex(connection, resolveName(collection)));
+  }
+  if (options.rateLimitStorage === 'database' && !excluded.has('rateLimit')) {
+    results.push(await ensureLookupIndex(connection, resolveName('rateLimit'), 'lastRequest'));
+  }
+  for (const key of ['core', ...(options.plugins ?? [])]) {
+    for (const [table, indexes] of Object.entries(BA_SCHEMA_INDEXES_BY_PLUGIN[key] ?? {})) {
+      if (excluded.has(table)) continue;
+      const target = resolveName(table);
+      const existing = await listIndexesOf(connection, target);
+      for (const index of indexes) {
+        const blocker = schemaIndexBlocker(target, index, existing);
+        if (blocker) results.push(blocker);
       }
     }
   }
   return results;
 }
+
+/**
+ * Better Auth creates a schema-declared table index on the first write to its table, and that
+ * write fails when MongoDB refuses the index; an index with the same key and uniqueness under
+ * another name is such a refusal (code 85). Reported as `blocked`, never dropped here.
+ */
+function schemaIndexBlocker(
+  target: string,
+  index: BetterAuthTableIndex,
+  existing: Array<Record<string, unknown>>,
+): BetterAuthIndexResult | undefined {
+  const name = betterAuthIndexName(target, index.fields, index.unique);
+  const key = keySignature(Object.fromEntries(index.fields.map((f) => [f, 1])));
+  const holder = existing.find(
+    (ix) =>
+      ix.name !== name &&
+      keySignature(ix.key) === key &&
+      (ix.unique === true) === (index.unique === true) &&
+      ix.partialFilterExpression === undefined,
+  );
+  if (!holder) return undefined;
+  return {
+    collection: target,
+    name,
+    status: 'blocked',
+    reason:
+      `index "${String(holder.name)}" holds { ${index.fields.join(', ')} } under another name, so ` +
+      `Better Auth cannot create "${name}" and every write to ${target} fails; replace it with "${name}"`,
+  };
+}
+
+/**
+ * Ensure the TTL index that reaps expired Better Auth sessions; the session slice of
+ * {@link ensureBetterAuthIndexes}. Returns `false` only when the index could not be ensured.
+ */
+export async function ensureBetterAuthSessionTtl(
+  connection: IndexCreator,
+  options: { collection?: string } = {},
+): Promise<boolean> {
+  const result = await ensureTtlIndex(connection, options.collection ?? 'session');
+  return result.status === 'created' || result.status === 'exists';
+}
+
+// ============================================================================
+// clearActiveOrganizationFromSessions — org-delete / member-removal integrity
+// ============================================================================
+
+/**
+ * Minimal structural surface for the one write we need. Satisfied by BOTH a
+ * native MongoDB `Collection` (`db.collection('session')`) and a Mongoose
+ * `Model` — so the host passes whichever it has, and mongokit keeps mongoose +
+ * the mongodb driver as peer deps with zero runtime import.
+ */
 
 export interface SessionUpdaterLike {
   updateMany(

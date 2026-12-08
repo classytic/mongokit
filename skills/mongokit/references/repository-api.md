@@ -7,6 +7,7 @@ The factory installs plugins in the safe order (registry, tenant, soft delete, t
 fails fast on a bad order.
 
 Every method takes an options bag last: `{ session, organizationId, select, populate, lean, throwOnNotFound, bypassTenant, includeDeleted, comment, maxTimeMS }`.
+`getById`, `getByQuery`, `getOne` and `update` return hydrated documents (virtuals, getters and `toJSON` apply); pass `lean: true` per call, or `RepositoryOptions.lean: true`, for plain objects. List reads and `findOneAndUpdate` are lean. `create` returns the saved document.
 
 ## Reads
 

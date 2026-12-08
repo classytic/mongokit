@@ -182,6 +182,46 @@ included) and collation: replayed elsewhere it is `repo.cursor.scope_mismatch` (
 configurePaginationDefaults({ defaultCountStrategy: 'capped', cursorSecret, maxOffset: 50_000 });
 ```
 
+### Pagination cost
+
+| Path | Queries per page | Notes |
+|---|---|---|
+| offset + `exact` (the default) | 2: `find` (limit + 1) and `countDocuments`, run in parallel | The count costs O(rows matching the filter) on every page, including page 1. |
+| offset + `capped` | 2, but the count stops at `countLimit` (default 10,000) | `total` is exact below the cap; at the cap, `totalIsEstimate: true`. |
+| offset + `cached` | 1 most of the time | The capped count is memoised per filter for `countCacheTtlMs` (30 s). Inside a transaction it counts as `capped`. |
+| offset + `none` | 1 | `total: 0`, `pages: 0`. `hasNext` still comes from the limit + 1 fetch. |
+| offset + `estimated` | 1 + collection metadata | Only applies with no filter and no session. Otherwise it counts exactly. |
+| keyset | 1: `find` (limit + 1) | No count. The cost per page stays flat at any depth. |
+
+Choosing a count strategy:
+
+- **`none`**: infinite scroll and "load more", where nobody reads a page count.
+- **`capped`**: admin tables that show "1-25 of 10,000+". Use it as the deployment default
+  when the collections can grow.
+- **`cached`**: a hot list where a total up to 30 s stale is acceptable, such as a dashboard
+  list polled by many clients.
+- **`exact`**: small collections, or where the total is a business figure. A figure that
+  matters belongs in an aggregate, not a list envelope.
+
+Both paths need one index shaped `{ <tenant>, <equality filter fields>, <sort field>: -1, _id: -1 }`,
+for example `{ organizationId: 1, status: 1, createdAt: -1, _id: -1 }`. Without the `_id`
+tail, ties on the sort field force a blocking in-memory sort on every page. Range filters
+(`$gt`, `$ne`, `$in` over many values) go after the sort keys. The exact count uses the
+`{ tenant, filter fields }` prefix of the same index.
+
+The keyset warning ("has no matching schema-declared compound index") reads the schema's
+**declarations**. It is logged once per (model, filter shape, sort) per process. An index
+declared with `schema.index()` but never built (`autoIndex: false` and no deploy step)
+does not trigger it, even while the server runs a COLLSCAN and an in-memory SORT. To ask
+the server instead, call `verifyIndexes(connection)` from `@classytic/mongokit/indexes` at
+boot in production, and log `formatIndexReport(report)` once. To check each model on its
+first use, add the opt-in plugin:
+
+```ts
+import { indexCheckPlugin } from '@classytic/mongokit/indexes';
+const repo = new Repository(Order, [indexCheckPlugin()]); // warns once per model if a declared index is not built
+```
+
 ### Transactions
 
 ```ts

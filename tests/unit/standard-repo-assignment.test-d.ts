@@ -47,6 +47,16 @@ void asMinimal;
 void asStandard;
 void asRepositoryLike;
 
+// ── repo-core's own adapter seam: the exact assertions arc makes ───────
+import type { DataAdapter, RepositoryLike as RcRepositoryLike } from '@classytic/repo-core/adapter';
+
+const asRcRepositoryLike: RcRepositoryLike = repo;
+const asRcRepositoryLikeOf: RcRepositoryLike<Branch> = repo;
+const asDataAdapterRepo: DataAdapter<Branch>['repository'] = repo;
+void asRcRepositoryLike;
+void asRcRepositoryLikeOf;
+void asDataAdapterRepo;
+
 // ── Per-method structural lockdown ─────────────────────────────────────
 // TypeScript method-shorthand uses bivariant parameter checks, so some
 // signature drifts pass whole-interface assignment. Force strict

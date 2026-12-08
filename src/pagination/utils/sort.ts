@@ -67,9 +67,7 @@ export function validateKeysetSort(sort: SortSpec, allowedPrimaryFields?: string
     }
   }
 
-  // Determine the direction from the first non-_id field
   const nonIdKeys = keys.filter((k) => k !== '_id');
-  const primaryDirection = sort[nonIdKeys[0]];
 
   // Allowlist gate — if configured, the primary field must be on the list.
   // Rejects at validation time rather than silently returning partial results
@@ -95,11 +93,12 @@ export function validateKeysetSort(sort: SortSpec, allowedPrimaryFields?: string
    * Forbidding them pushed callers onto the offset path — `skip(n)` — which is
    * the cost keyset exists to avoid.
    *
-   * `_id` keeps whatever direction the caller gave it; when absent it follows
-   * the primary field, so a sort that never mentions `_id` behaves as before.
+   * `_id` keeps whatever direction the caller gave it; when absent it takes the
+   * LAST key's direction, the offset path's rule (`withIdTiebreak`) and every kit's,
+   * so a keyset walk and an offset page order ties the same way.
    */
   if (!keys.includes('_id')) {
-    return normalizeSort({ ...sort, _id: primaryDirection });
+    return normalizeSort({ ...sort, _id: sort[nonIdKeys[nonIdKeys.length - 1] as string] });
   }
 
   return normalizeSort(sort);

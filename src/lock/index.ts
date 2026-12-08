@@ -22,7 +22,7 @@
  *     }
  *
  * `acquiredAt` is when the current holder took the lock (fresh acquire
- * or takeover of an expired lease, on `nowFn`'s clock). Renewals by
+ * or takeover of an expired lease, on the `now` clock). Renewals by
  * the same holder keep it, so `inspect().acquiredAt` answers "holder
  * since when".
  *
@@ -65,8 +65,8 @@
  *
  * ## Clock-skew assumption
  *
- * Both `expiresAt` and the `$lt` predicate use **client-side**
- * `new Date()`. A replica with a clock drifted forward by N
+ * Both `expiresAt` and the `$lt` predicate use the **client-side**
+ * `now` clock. A replica with a clock drifted forward by N
  * milliseconds will consider an unexpired lease "expired" N ms
  * early and may steal it. Hosts MUST keep replica clocks
  * synchronised within `leaseMs` (NTP / chrony / systemd-timesyncd).
@@ -103,18 +103,13 @@ export interface MongoLockAdapterOptions extends BaseLockAdapterOptions {
   /** Override the Mongoose model name. Default `MongoLock`. */
   modelName?: string;
   /**
-   * Clock for `tryAcquire` (expiry comparison + new expiry) and
-   * `inspect`. Inject one to drive lease expiry from tests or a host
-   * `Clock` port. Default `() => new Date()`.
-   *
-   * The collection's TTL index on `expiresAt` deletes by the server's
-   * real time, so in production `nowFn` must track wall-clock time: a
-   * clock running behind real time writes expiries the TTL monitor may
-   * already treat as past, and the lock can be swept (and taken by
-   * another holder) while still held. Skewed / frozen clocks are for
-   * tests only (use a far-future base there).
+   * `now` (from repo-core's `BaseLockAdapterOptions`, epoch ms, default `Date.now`) is the clock for
+   * every lease calculation: `tryAcquire`, `acquire` and `inspect`. The collection's TTL index on
+   * `expiresAt` deletes by the server's real time, so in production `now` must track wall-clock time:
+   * a clock running behind writes expiries the TTL monitor may already treat as past, and the lock
+   * can be swept (and taken by another holder) while still held. A frozen or advanced clock is for
+   * tests only.
    */
-  nowFn?: () => Date;
 }
 
 /**
@@ -163,8 +158,9 @@ export function createMongoLockAdapter(options: MongoLockAdapterOptions = {}): M
     collectionName = 'mongo_locks',
     modelName = 'MongoLock',
     defaultLeaseMs = 30_000,
-    nowFn = () => new Date(),
+    now: clock = () => Date.now(),
   } = options;
+  const clockDate = (): Date => new Date(clock());
 
   const conn: Connection | typeof mongoose = connection ?? mongoose;
   const model = getOrCreateModel(conn, modelName, collectionName);
@@ -172,7 +168,7 @@ export function createMongoLockAdapter(options: MongoLockAdapterOptions = {}): M
   return {
     async tryAcquire(name: string, holderId: string, leaseMs: number): Promise<boolean> {
       const ms = leaseMs > 0 ? leaseMs : defaultLeaseMs;
-      const now = nowFn();
+      const now = clockDate();
       const expiresAt = new Date(now.getTime() + ms);
 
       try {
@@ -232,7 +228,7 @@ export function createMongoLockAdapter(options: MongoLockAdapterOptions = {}): M
 
     async acquire(name: string, holderId: string, leaseMs: number): Promise<MongoLockAcquisition> {
       const ms = leaseMs > 0 ? leaseMs : defaultLeaseMs;
-      const now = nowFn();
+      const now = clockDate();
       const expiresAt = new Date(now.getTime() + ms);
       const holder = { $literal: holderId };
       // Same rule as `tryAcquire` (free, lapsed or ours), but the filter matches the row whoever
@@ -328,7 +324,7 @@ export function createMongoLockAdapter(options: MongoLockAdapterOptions = {}): M
       if (!doc) return null;
       // Treat expired docs as absent at the contract level — TTL hasn't
       // swept yet but the lease is conceptually free.
-      if (doc.expiresAt.getTime() <= nowFn().getTime()) return null;
+      if (doc.expiresAt.getTime() <= clockDate().getTime()) return null;
       return {
         name,
         holder: doc.holder,

@@ -73,7 +73,14 @@ export async function withTransaction<T>(
     return await runTransaction(session, callback, options.transactionOptions);
   } catch (error) {
     const err = error as Error;
-    if (options.allowFallback && isTransactionUnsupported(err)) {
+    // Never on a deployment whose topology runs transactions: its "does not support retryable
+    // writes" (Firestore without `retryWrites=false`) is a URI fix, not a licence to re-run the
+    // callback without atomicity.
+    if (
+      options.allowFallback &&
+      isTransactionUnsupported(err) &&
+      resolveTransactionSupport(connection) !== 'yes'
+    ) {
       options.onFallback?.(err);
       return await callback(session);
     }

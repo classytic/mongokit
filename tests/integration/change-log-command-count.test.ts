@@ -92,6 +92,10 @@ describe('changeLogPlugin command budget', () => {
     ],
     ['claim', (r, [id]) => r.claim(id!, { field: 'name', from: 'open', to: 'paid' }, { total: 9 })],
     [
+      'findOneAndUpdate returning a hydrated document (already whole: no re-read)',
+      (r, [id]) => r.findOneAndUpdate({ _id: id }, { $set: { total: 9 } }, { lean: false } as never),
+    ],
+    [
       'applyTransition',
       (r, [id]) =>
         r.applyTransition(

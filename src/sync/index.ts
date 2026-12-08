@@ -724,13 +724,38 @@ export function createChangeLogStore(
       const session = options.session ? { session: options.session as ClientSession } : {};
       // Staged rows are committed after every numbered one (the sequencer numbers above the top), so a staged
       // entry is newer; among them, staging order (`_id`) is the order the sequencer will number them in.
+      // ONE round trip under deferred sequencing, from the feed's counter row: the last staged row and the highest
+      // numbered one, as two uncorrelated `$lookup`s (`$unionWith` is refused inside a transaction). Before the first
+      // numbering there is no counter row, and the two reads run apart.
       if (deferred && pending) {
-        const staged = (await pending
-          .findOne(filter, null, session)
-          .sort({ _id: -1 })
-          .lean()
-          .exec()) as Record<string, unknown> | null;
+        const [both] = (await counter
+          .aggregate(
+            [
+              { $match: { _id: counterId } },
+              {
+                $lookup: {
+                  from: pending.collection.name,
+                  pipeline: [{ $match: filter }, { $sort: { _id: -1 } }, { $limit: 1 }],
+                  as: 'staged',
+                },
+              },
+              {
+                $lookup: {
+                  from: entries.collection.name,
+                  pipeline: [{ $match: filter }, { $sort: { seq: -1 } }, { $limit: 1 }],
+                  as: 'numbered',
+                },
+              },
+              { $project: { _id: 0, staged: 1, numbered: 1 } },
+            ],
+            session,
+          )
+          .exec()) as Array<{ staged: Array<Record<string, unknown>>; numbered: Array<Record<string, unknown>> }>;
+        const staged = both
+          ? both.staged[0]
+          : ((await pending.findOne(filter, null, session).sort({ _id: -1 }).lean().exec()) as Record<string, unknown> | null);
         if (staged) return { ...toEntry({ ...staged, seq: 0 }), cursor: '' };
+        if (both) return both.numbered[0] ? toEntry(both.numbered[0]) : null;
       }
       const row = (await entries
         .findOne(filter, null, session)

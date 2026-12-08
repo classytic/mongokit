@@ -183,6 +183,16 @@ export interface RepositoryOptions {
   warnOnStrictQueryStrip?: boolean;
 
   /**
+   * What `getById`, `getByQuery`, `getOne` and `update` return when a call names no `lean`:
+   * hydrated mongoose documents (`false`, the default: virtuals, getters and `toJSON` transforms
+   * apply) or plain objects (`true`). A per-call `lean` wins. `create` always returns the saved
+   * document.
+   *
+   * @default false
+   */
+  lean?: boolean;
+
+  /**
    * Names of plugins that MUST be present in the plugin chain at
    * construction time. Throws a `TypeError` from the constructor if
    * any listed plugin is absent — eliminates the silent-misconfig

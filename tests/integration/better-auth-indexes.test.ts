@@ -1,160 +1,269 @@
 /**
- * Integration tests for `ensureBetterAuthIndexes`.
- *
- * Better Auth's mongo adapter creates NO indexes — not on `session.token`
- * (read on every authenticated request), not a unique one on `user.email`.
- * These tests assert against a REAL mongo connection that the helper closes
- * that gap, that it is idempotent, and — the load-bearing behaviour — that a
- * collection already holding duplicates DEGRADES the unique index instead of
- * throwing and taking the boot down with it.
+ * Better Auth indexes: Better Auth names and creates every index its schema declares
+ * (`betterAuthIndexPlugin` adds the lookups that schema lacks); `ensureBetterAuthIndexes`
+ * keeps only the `expiresAt` TTL reapers, accepts an equivalent index under any name, and
+ * reports an index that would block Better Auth's own.
  */
 
+import {
+  getAuthTablesWithResolvedIndexes,
+  getDatabaseIndexName,
+} from '@better-auth/core/db/internal';
+import { mongodbAdapter } from '@better-auth/mongo-adapter';
+import { betterAuth } from 'better-auth';
+import { organization } from 'better-auth/plugins';
 import mongoose from 'mongoose';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { BA_INDEXES_BY_PLUGIN, ensureBetterAuthIndexes } from '../../src/better-auth/index.js';
+import {
+  BA_TTL_COLLECTIONS_BY_PLUGIN,
+  betterAuthIndexName,
+  betterAuthIndexPlugin,
+  ensureBetterAuthIndexes,
+  ensureBetterAuthSessionTtl,
+} from '../../src/better-auth/index.js';
 import { connectDB, disconnectDB } from '../setup.js';
 
-/**
- * Index names on a collection, excluding mongo's implicit `_id_`.
- * A collection the helper never touched does not exist at all, and mongo
- * answers `listIndexes` on a missing namespace with an error — that is the
- * same observable as "no indexes", so normalise it to `[]`.
- */
-async function indexNames(collection: string): Promise<string[]> {
+const DB_NAME = `ba_indexes_${process.pid}`;
+const db = () => mongoose.connection.getClient().db(DB_NAME);
+
+type Ix = {
+  name: string;
+  key: Record<string, number>;
+  unique?: boolean;
+  expireAfterSeconds?: number;
+};
+async function indexes(collection: string): Promise<Ix[]> {
   try {
-    const ixs = await mongoose.connection.db!.collection(collection).indexes();
-    return ixs
-      .map((ix) => String(ix.name))
-      .filter((n) => n !== '_id_')
-      .sort();
+    return ((await db().collection(collection).indexes()) as Ix[]).filter((i) => i.name !== '_id_');
   } catch {
     return [];
-  }
-}
-
-async function indexByName(collection: string, name: string) {
-  try {
-    const ixs = await mongoose.connection.db!.collection(collection).indexes();
-    return ixs.find((ix) => ix.name === name) as
-      | { unique?: boolean; expireAfterSeconds?: number; key: Record<string, number> }
-      | undefined;
-  } catch {
-    return undefined;
   }
 }
 
 beforeAll(async () => {
   await connectDB();
 });
-
 afterAll(async () => {
+  await db()
+    .dropDatabase()
+    .catch(() => undefined);
   await disconnectDB();
 });
-
 beforeEach(async () => {
-  const db = mongoose.connection.db!;
-  for (const name of [
-    'user',
-    'session',
-    'account',
-    'verification',
-    'organization',
-    'member',
-    'invitation',
-  ]) {
-    await db.collection(name).deleteMany({});
-    await db
-      .collection(name)
-      .dropIndexes()
-      .catch(() => undefined);
-  }
+  await db()
+    .dropDatabase()
+    .catch(() => undefined);
+});
+
+describe('betterAuthIndexName', () => {
+  it("matches Better Auth's own rule, including the hashed form past 63 bytes", () => {
+    const cases: Array<[string, string[], boolean]> = [
+      ['user', ['email'], true],
+      ['session', ['userId'], false],
+      ['member', ['organizationId', 'userId'], true],
+      ['a_very_long_table_name_for_testing', ['firstLongFieldName', 'secondLongFieldName'], false],
+    ];
+    for (const [table, fields, unique] of cases) {
+      expect(betterAuthIndexName(table, fields, unique)).toBe(
+        getDatabaseIndexName(table, { fields, unique }),
+      );
+    }
+  });
+});
+
+describe('betterAuthIndexPlugin', () => {
+  it("lands in Better Auth's resolved schema under Better Auth's names", () => {
+    const { indexesByTable } = getAuthTablesWithResolvedIndexes({
+      plugins: [betterAuthIndexPlugin({ plugins: ['organization'] }) as never, organization()],
+    });
+    expect(indexesByTable.get('account')).toContainEqual(
+      expect.objectContaining({ name: 'account_providerId_accountId_idx' }),
+    );
+    expect(indexesByTable.get('member')).toContainEqual(
+      expect.objectContaining({ name: 'member_organizationId_userId_uidx', unique: true }),
+    );
+  });
+
+  it('declares no table the host did not enable', () => {
+    expect(Object.keys(betterAuthIndexPlugin().schema)).toEqual(['account']);
+  });
+
+  it('Better Auth creates the declared index itself on the first write', async () => {
+    const auth = betterAuth({
+      secret: 'mongokit-better-auth-test-secret-32+chars',
+      baseURL: 'http://test',
+      database: mongodbAdapter(db()),
+      plugins: [betterAuthIndexPlugin({ plugins: ['organization'] }), organization()],
+    });
+    const ctx = await auth.$context;
+    await ctx.adapter.create({
+      model: 'member',
+      data: { organizationId: 'o1', userId: 'u1', role: 'owner', createdAt: new Date() },
+    });
+    const member = await indexes('member');
+    expect(member.find((i) => i.name === 'member_organizationId_userId_uidx')?.unique).toBe(true);
+  });
 });
 
 describe('ensureBetterAuthIndexes', () => {
-  it('creates the core index set BA never creates itself', async () => {
-    const results = await ensureBetterAuthIndexes(mongoose.connection as never);
-
-    expect(results.every((r) => r.status === 'created')).toBe(true);
-    expect(await indexNames('session')).toContain('ba_session_token');
-    expect(await indexNames('session')).toContain('ba_session_userId');
-    expect(await indexNames('user')).toContain('ba_user_email');
-    expect(await indexNames('account')).toContain('ba_account_issuer_accountId');
-    expect(await indexNames('verification')).toContain('ba_verification_identifier');
-  });
-
-  it('marks session.token and user.email unique', async () => {
-    await ensureBetterAuthIndexes(mongoose.connection as never);
-    expect((await indexByName('session', 'ba_session_token'))?.unique).toBe(true);
-    expect((await indexByName('user', 'ba_user_email'))?.unique).toBe(true);
-  });
-
-  it('creates TTL indexes that bound the self-expiring collections', async () => {
-    await ensureBetterAuthIndexes(mongoose.connection as never);
-    // expireAfterSeconds: 0 => reap once each row's own expiresAt has passed.
-    expect((await indexByName('session', 'ttl_session_expiresAt'))?.expireAfterSeconds).toBe(0);
-    expect(
-      (await indexByName('verification', 'ttl_verification_expiresAt'))?.expireAfterSeconds,
-    ).toBe(0);
-  });
-
-  it('is idempotent — a second run changes nothing and still reports created', async () => {
-    await ensureBetterAuthIndexes(mongoose.connection as never);
-    const before = await indexNames('session');
-    const results = await ensureBetterAuthIndexes(mongoose.connection as never);
-    expect(results.some((r) => r.status === 'failed')).toBe(false);
-    expect(await indexNames('session')).toEqual(before);
-  });
-
-  it('DEGRADES a unique index instead of throwing when duplicates already exist', async () => {
-    // The real-world case: historical rows violate uniqueness. Refusing to boot
-    // over that would be worse than running with a plain lookup index.
-    await mongoose.connection.db!.collection('user').insertMany([
-      { email: 'dupe@example.com', name: 'A' },
-      { email: 'dupe@example.com', name: 'B' },
+  it("creates only the TTL reapers, under Better Auth's naming rule", async () => {
+    const report = await ensureBetterAuthIndexes(db(), { plugins: ['organization'] });
+    expect(report.map((r) => [r.collection, r.name, r.status])).toEqual([
+      ['session', 'session_expiresAt_idx', 'created'],
+      ['verification', 'verification_expiresAt_idx', 'created'],
+      ['invitation', 'invitation_expiresAt_idx', 'created'],
     ]);
-
-    const results = await ensureBetterAuthIndexes(mongoose.connection as never);
-    const email = results.find((r) => r.name === 'ba_user_email');
-
-    expect(email?.status).toBe('degraded');
-    expect(email?.reason).toBeTruthy();
-    // The lookup index still exists, just without the unique constraint.
-    expect(await indexNames('user')).toContain('ba_user_email');
-    expect((await indexByName('user', 'ba_user_email'))?.unique).toBeUndefined();
+    expect((await indexes('session')).map((i) => [i.name, i.expireAfterSeconds])).toEqual([
+      ['session_expiresAt_idx', 0],
+    ]);
+    expect(await indexes('user')).toEqual([]);
+    expect(await indexes('member')).toEqual([]);
   });
 
-  it('only touches core collections until a plugin is requested', async () => {
-    await ensureBetterAuthIndexes(mongoose.connection as never);
-    expect(await indexNames('organization')).toEqual([]);
-
-    await ensureBetterAuthIndexes(mongoose.connection as never, { plugins: ['organization'] });
-    expect(await indexNames('organization')).toContain('ba_organization_slug');
-    expect(await indexNames('member')).toContain('ba_member_org_user');
+  it('a Better-Auth-created index beside it is no failure', async () => {
+    await db()
+      .collection('user')
+      .createIndex({ email: 1 }, { name: 'user_email_uidx', unique: true });
+    await db()
+      .collection('session')
+      .createIndex({ token: 1 }, { name: 'session_token_uidx', unique: true });
+    await db()
+      .collection('session')
+      .createIndex({ userId: 1 }, { name: 'session_userId_idx', unique: false });
+    await db()
+      .collection('member')
+      .createIndex(
+        { organizationId: 1, userId: 1 },
+        { name: 'member_organizationId_userId_uidx', unique: true },
+      );
+    const report = await ensureBetterAuthIndexes(db(), { plugins: ['organization'] });
+    expect(report.filter((r) => r.status !== 'created')).toEqual([]);
   });
 
-  it('honours usePlural and modelOverrides when resolving collection names', async () => {
-    await ensureBetterAuthIndexes(mongoose.connection as never, { usePlural: true });
-    expect(await indexNames('users')).toContain('ba_user_email');
-    // The singular collection is left untouched.
-    expect(await indexNames('user')).toEqual([]);
-
-    await ensureBetterAuthIndexes(mongoose.connection as never, {
-      modelOverrides: { session: 'auth_sessions' },
+  it('an equivalent TTL index under an old name is satisfied, not failed, and left alone', async () => {
+    await db()
+      .collection('session')
+      .createIndex({ expiresAt: 1 }, { name: 'ttl_session_expiresAt', expireAfterSeconds: 0 });
+    const report = await ensureBetterAuthIndexes(db());
+    expect(report.find((r) => r.collection === 'session')).toEqual({
+      collection: 'session',
+      name: 'ttl_session_expiresAt',
+      status: 'exists',
     });
-    expect(await indexNames('auth_sessions')).toContain('ba_session_token');
+    expect((await indexes('session')).map((i) => i.name)).toEqual(['ttl_session_expiresAt']);
+    expect(await ensureBetterAuthSessionTtl(db())).toBe(true);
   });
 
-  it('skips excluded collections', async () => {
-    await ensureBetterAuthIndexes(mongoose.connection as never, { exclude: ['user'] });
-    expect(await indexNames('user')).toEqual([]);
-    expect(await indexNames('session')).toContain('ba_session_token');
+  it('the same key with incompatible options is degraded and never dropped', async () => {
+    await db()
+      .collection('session')
+      .createIndex({ expiresAt: 1 }, { name: 'session_expiry_lookup' });
+    const report = await ensureBetterAuthIndexes(db());
+    const session = report.find((r) => r.collection === 'session');
+    expect(session?.status).toBe('degraded');
+    expect(session?.reason).toContain('session_expiry_lookup');
+    expect((await indexes('session')).map((i) => i.name)).toEqual(['session_expiry_lookup']);
   });
 
-  it('declares an index for every hot Better Auth lookup path', () => {
-    const core = BA_INDEXES_BY_PLUGIN.core!;
-    // Guards against someone trimming the spec: these back per-request reads.
-    expect(core.some((s) => s.collection === 'session' && 'token' in s.keys)).toBe(true);
-    expect(core.some((s) => s.collection === 'user' && 'email' in s.keys)).toBe(true);
-    expect(core.some((s) => s.collection === 'account' && 'accountId' in s.keys)).toBe(true);
+  it("reports an old-named index that blocks Better Auth's own, and leaves it", async () => {
+    await db()
+      .collection('member')
+      .createIndex({ organizationId: 1, userId: 1 }, { name: 'ba_member_org_user', unique: true });
+    const report = await ensureBetterAuthIndexes(db(), { plugins: ['organization'] });
+    const blocked = report.find((r) => r.collection === 'member');
+    expect(blocked?.status).toBe('blocked');
+    expect(blocked?.name).toBe('member_organizationId_userId_uidx');
+    expect(blocked?.reason).toContain('ba_member_org_user');
+    expect((await indexes('member')).map((i) => i.name)).toEqual(['ba_member_org_user']);
+  });
+
+  it('blocked is real: Better Auth then fails the write that creates its index', async () => {
+    await db()
+      .collection('member')
+      .createIndex({ organizationId: 1, userId: 1 }, { name: 'ba_member_org_user', unique: true });
+    const auth = betterAuth({
+      secret: 'mongokit-better-auth-test-secret-32+chars',
+      baseURL: 'http://test',
+      database: mongodbAdapter(db()),
+      plugins: [betterAuthIndexPlugin({ plugins: ['organization'] }), organization()],
+    });
+    const ctx = await auth.$context;
+    await expect(
+      ctx.adapter.create({
+        model: 'member',
+        data: { organizationId: 'o1', userId: 'u1', role: 'owner', createdAt: new Date() },
+      }),
+    ).rejects.toThrow(/different name/);
+  });
+
+  it('a non-unique index on a unique slot does not block Better Auth (both may exist)', async () => {
+    await db()
+      .collection('member')
+      .createIndex({ organizationId: 1, userId: 1 }, { name: 'member_lookup' });
+    const report = await ensureBetterAuthIndexes(db(), { plugins: ['organization'] });
+    expect(report.find((r) => r.collection === 'member')).toBeUndefined();
+  });
+
+  it('honours usePlural, modelOverrides and exclude', async () => {
+    await ensureBetterAuthIndexes(db(), { usePlural: true, exclude: ['verification'] });
+    expect((await indexes('sessions')).map((i) => i.name)).toEqual(['sessions_expiresAt_idx']);
+    expect(await indexes('verifications')).toEqual([]);
+    await ensureBetterAuthIndexes(db(), { modelOverrides: { session: 'auth_sessions' } });
+    expect((await indexes('auth_sessions')).map((i) => i.name)).toEqual([
+      'auth_sessions_expiresAt_idx',
+    ]);
+  });
+
+  it('covers every self-expiring collection', () => {
+    expect(Object.values(BA_TTL_COLLECTIONS_BY_PLUGIN).flat().sort()).toEqual([
+      'deviceCode',
+      'invitation',
+      'session',
+      'verification',
+    ]);
+  });
+});
+
+describe('ensureBetterAuthIndexes — rateLimitStorage: database', () => {
+  it('ensures { lastRequest: 1 } on rateLimit, named by Better Auth’s rule, only when asked', async () => {
+    expect((await ensureBetterAuthIndexes(db())).some((r) => r.collection === 'rateLimit')).toBe(
+      false,
+    );
+    const report = await ensureBetterAuthIndexes(db(), { rateLimitStorage: 'database' });
+    const name = betterAuthIndexName('rateLimit', ['lastRequest']);
+    expect(report.find((r) => r.collection === 'rateLimit')).toEqual({
+      collection: 'rateLimit',
+      name,
+      status: 'created',
+    });
+    expect((await indexes('rateLimit')).map((i) => [i.name, i.key])).toEqual([
+      [name, { lastRequest: 1 }],
+    ]);
+    const again = await ensureBetterAuthIndexes(db(), { rateLimitStorage: 'database' });
+    expect(again.find((r) => r.collection === 'rateLimit')?.status).toBe('exists');
+  });
+
+  it('an equivalent index under another name is accepted and left alone', async () => {
+    await db().collection('rateLimit').createIndex({ lastRequest: 1 }, { name: 'rl_last' });
+    const report = await ensureBetterAuthIndexes(db(), { rateLimitStorage: 'database' });
+    expect(report.find((r) => r.collection === 'rateLimit')).toEqual({
+      collection: 'rateLimit',
+      name: 'rl_last',
+      status: 'exists',
+    });
+    expect((await indexes('rateLimit')).map((i) => i.name)).toEqual(['rl_last']);
+  });
+
+  it('honours usePlural and exclude', async () => {
+    const plural = await ensureBetterAuthIndexes(db(), {
+      rateLimitStorage: 'database',
+      usePlural: true,
+    });
+    expect(plural.find((r) => r.collection.startsWith('rateLimit'))?.collection).toBe('rateLimits');
+    const excluded = await ensureBetterAuthIndexes(db(), {
+      rateLimitStorage: 'database',
+      exclude: ['rateLimit'],
+    });
+    expect(excluded.some((r) => r.collection.startsWith('rateLimit'))).toBe(false);
   });
 });

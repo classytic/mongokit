@@ -47,6 +47,10 @@
  */
 
 import type { CountStrategy, PaginationConfig } from '../types/pagination.js';
+
+/** The default page cap of BOTH the query parser and the repository: two defaults would let the lower win silently. */
+export const DEFAULT_MAX_LIMIT = 100;
+
 import type { CursorSecret } from './utils/cursor-signing.js';
 
 /**

@@ -6,6 +6,7 @@
 
 import type { PaginationConfig } from '../../types/pagination.js';
 import { createError } from '../../utils/error.js';
+import { DEFAULT_MAX_LIMIT } from '../defaults.js';
 
 /**
  * Validates and sanitizes limit value
@@ -23,7 +24,7 @@ export function validateLimit(limit: number | string, config: PaginationConfig):
   }
 
   // maxLimit: 0 means unlimited — no cap applied
-  const max = config.maxLimit ?? 100;
+  const max = config.maxLimit ?? DEFAULT_MAX_LIMIT;
   if (max === 0) return Math.floor(parsed);
   return Math.min(Math.floor(parsed), max);
 }

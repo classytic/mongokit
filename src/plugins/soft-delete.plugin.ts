@@ -6,6 +6,7 @@
 import type { OffsetPaginationResult } from '@classytic/repo-core/pagination';
 import { type RetryPolicy, throwIfAborted, withRetry } from '@classytic/repo-core/repository';
 import type { ClientSession, PopulateOptions } from 'mongoose';
+import { collectionExists } from '../indexes/collection-exists.js';
 import { ALL_OPERATIONS, OP_REGISTRY } from '../operations.js';
 import { HOOK_PRIORITY } from '../Repository.js';
 import { declareCollectionScope } from '../repository/join-scope.js';
@@ -159,23 +160,11 @@ export function softDeletePlugin(options: SoftDeleteOptions = {}): Plugin {
         );
       }
 
-      // Create TTL index if configured
+      // Create the TTL index if configured — after checking it is not there. A createIndex
+      // that fails (already exists with other options, or no index permission) closes the
+      // connection on Firestore, so this runs on every construction only as reads.
       if (ttlDays !== undefined && ttlDays > 0) {
-        const ttlSeconds = ttlDays * 24 * 60 * 60;
-        repo.Model.collection
-          .createIndex(
-            { [deletedField]: 1 },
-            {
-              expireAfterSeconds: ttlSeconds,
-              partialFilterExpression: { [deletedField]: { $type: 'date' } },
-            },
-          )
-          .catch((err: Error & { code?: number }) => {
-            // Error code 85/86: index already exists with same/different options — safe to ignore
-            if (err.code !== 85 && err.code !== 86 && !err.message.includes('already exists')) {
-              warn(`[softDeletePlugin] Failed to create TTL index: ${err.message}`);
-            }
-          });
+        void ensureSoftDeleteTtl(repo.Model, deletedField, ttlDays * 24 * 60 * 60);
       }
 
       // Hook: before:delete - Perform soft delete instead of hard delete
@@ -628,4 +617,40 @@ export interface SoftDeleteMethods<TDoc> {
       session?: unknown;
     },
   ): Promise<OffsetPaginationResult<TDoc>>;
+}
+
+/**
+ * Ensure the soft-delete TTL index, sending `createIndex` only when no index on
+ * `{ [deletedField]: 1 }` exists, and `listIndexes` only when the collection does.
+ * Fire-and-forget at construction: a failure is a warning, never an unhandled rejection.
+ */
+async function ensureSoftDeleteTtl(
+  model: RepositoryInstance['Model'],
+  deletedField: string,
+  ttlSeconds: number,
+): Promise<void> {
+  const collection = model.collection;
+  try {
+    if ((await collectionExists(model.db, collection.collectionName)) !== false) {
+      const live = (await collection.listIndexes().toArray()) as Array<{ key?: object }>;
+      const sameKey = live.find((ix) => {
+        const keys = Object.keys(ix.key ?? {});
+        return keys.length === 1 && keys[0] === deletedField;
+      });
+      if (sameKey) return; // present, possibly with other options: never rebuilt from here
+    }
+    await collection.createIndex(
+      { [deletedField]: 1 },
+      {
+        expireAfterSeconds: ttlSeconds,
+        partialFilterExpression: { [deletedField]: { $type: 'date' } },
+      },
+    );
+  } catch (err) {
+    const e = err as Error & { code?: number };
+    // 85/86: created concurrently with other options — safe to ignore.
+    if (e.code !== 85 && e.code !== 86 && !String(e.message).includes('already exists')) {
+      warn(`[softDeletePlugin] Failed to create TTL index: ${e.message}`);
+    }
+  }
 }

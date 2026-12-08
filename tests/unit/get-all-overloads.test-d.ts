@@ -7,6 +7,7 @@ import type {
   KeysetPaginationResult,
   OffsetPaginationResult,
 } from '@classytic/repo-core/pagination';
+import type { PaginationParams } from '@classytic/repo-core/repository';
 import type { Document, Types } from 'mongoose';
 import type { Repository } from '../../src/Repository.js';
 
@@ -16,6 +17,7 @@ interface Row extends Document {
 }
 
 declare const repo: Repository<Row>;
+declare const contractParams: PaginationParams<Row>;
 
 type Equal<A, B> =
   (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
@@ -37,5 +39,15 @@ async function overloads() {
   assert<Equal<typeof detected, OffsetPaginationResult<Row> | KeysetPaginationResult<Row> | Row[]>>(
     true,
   );
+
+  // No params at all: the contract's `getAll(params?)`, resolved to the default mode.
+  const bare = await repo.getAll();
+  assert<Equal<typeof bare, OffsetPaginationResult<Row> | KeysetPaginationResult<Row> | Row[]>>(
+    true,
+  );
+
+  // repo-core's `PaginationParams` (Filter IR `filters`, `countStrategy`) passes through unchanged.
+  const rc = await repo.getAll(contractParams);
+  assert<Equal<typeof rc, OffsetPaginationResult<Row> | KeysetPaginationResult<Row> | Row[]>>(true);
 }
 void overloads;

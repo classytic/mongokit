@@ -63,7 +63,7 @@ describe('validateKeysetSort — allowlist mode', () => {
     expect(validateKeysetSort({ createdAt: -1, score: 1 }, ['createdAt', 'score'])).toEqual({
       createdAt: -1,
       score: 1,
-      _id: -1,
+      _id: 1, // the tiebreaker takes the last key's direction
     });
   });
 });

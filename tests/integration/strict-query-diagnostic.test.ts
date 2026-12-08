@@ -15,7 +15,7 @@
 import mongoose, { Schema } from 'mongoose';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Repository } from '../../src/index.js';
-import { configureLogger } from '../../src/utils/logger.js';
+import { configureLogger, resetWarnOnce } from '../../src/utils/logger.js';
 import { connectDB, createTestModel, disconnectDB } from '../setup.js';
 
 interface IOrg {
@@ -44,6 +44,7 @@ describe('warnOnStrictQueryStrip — silent-strip diagnostic', () => {
     await Model.deleteMany({});
     warnSpy = vi.fn();
     configureLogger({ warn: warnSpy });
+    resetWarnOnce(); // the dedupe is per process: each test starts unwarned
   });
   afterEach(() => {
     configureLogger({ warn: console.warn.bind(console) });

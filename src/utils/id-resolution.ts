@@ -147,3 +147,45 @@ export function idVariants(id: unknown): unknown[] {
   }
   return [id];
 }
+
+/**
+ * The one string an id value has as an identity key, or `undefined` when the value cannot be an id of this type.
+ * An ObjectId is its lowercase hex: an ObjectId instance and its 24-hex string are one identity.
+ */
+export function canonicalMongoId(value: unknown, idType: IdType): string | undefined {
+  if (value === null || value === undefined || value === '') return undefined;
+  if (idType === 'objectid') {
+    const hex = (value as { toHexString?: () => string }).toHexString;
+    if (typeof value === 'object' && typeof hex === 'function')
+      return hex.call(value).toLowerCase();
+    return typeof value === 'string' && /^[0-9a-fA-F]{24}$/.test(value)
+      ? value.toLowerCase()
+      : undefined;
+  }
+  if (typeof value === 'string' || typeof value === 'number') return String(value);
+  if (
+    typeof value === 'object' &&
+    typeof (value as { toHexString?: unknown }).toHexString === 'function'
+  ) {
+    return (value as { toHexString: () => string }).toHexString();
+  }
+  return typeof value === 'object' && value !== null && 'toString' in value && idType === 'uuid'
+    ? String(value)
+    : undefined;
+}
+
+/**
+ * Which deployment a connection talks to: its seed hosts, sorted (one host:port is one server). Two connections to one cluster
+ * share an identity namespace, so a write through either evicts what the other cached; a connection whose hosts are
+ * unknown is its own namespace.
+ */
+export function clusterIdentity(connection: unknown): string {
+  const conn = connection as {
+    id?: number;
+    getClient?: () => { options?: { hosts?: unknown[] } } | undefined;
+  };
+  const options = conn.getClient?.()?.options;
+  const hosts = (options?.hosts ?? []).map((h) => String(h)).sort();
+  if (hosts.length === 0) return `connection:${String(conn.id ?? 'unknown')}`;
+  return hosts.join(',');
+}

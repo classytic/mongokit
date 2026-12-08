@@ -157,18 +157,24 @@ export function changeLogPlugin(options: ChangeLogPluginOptions): Plugin {
         if (context.session !== undefined) query.session(context.session as never);
         return query.exec();
       };
-      /** A write's result is the feed row only when it is the whole post-image, as a plain object. */
+      /** A write's result is the feed row when it is the whole post-image: un-narrowed, plain or hydrated. */
       const isWholePostImage = (result: unknown, context: RepositoryContext): boolean => {
         if (!result || typeof result !== 'object') return false;
-        if (typeof (result as { toObject?: unknown }).toObject === 'function') return false;
         const c = context as Record<string, unknown>;
         return !c.select && !c.projection && !c.populate && c.returnDocument !== 'before';
+      };
+      /** A hydrated result as its plain object (what a lean read of it returns). */
+      const plain = (result: unknown): unknown => {
+        const toObject = (result as { toObject?: (o?: object) => unknown }).toObject;
+        return typeof toObject === 'function'
+          ? toObject.call(result, { depopulate: true })
+          : result;
       };
       /** `upsert` from the result the write returned; a narrowed result is re-read by id (one read, that verb only). */
       const captureResult = async (result: unknown, context: RepositoryContext): Promise<void> => {
         const id = toRecord(result)?._id;
         if (id === undefined) return; // no match, a lost CAS, or nothing returned: nothing changed here
-        if (isWholePostImage(result, context)) return upsert(result, context);
+        if (isWholePostImage(result, context)) return upsert(plain(result), context);
         const doc = await reread(id, context);
         if (doc) await upsert(doc, context);
         else await tombstone(id, context);

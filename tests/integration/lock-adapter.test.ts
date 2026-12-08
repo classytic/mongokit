@@ -78,11 +78,11 @@ describe('createMongoLockAdapter', () => {
     const base = Date.UTC(2100, 0, 1);
     function clockedLock(collectionName: string) {
       let t = base;
-      const lock = createMongoLockAdapter({ collectionName, nowFn: () => new Date(t) });
+      const lock = createMongoLockAdapter({ collectionName, now: () => t });
       return { lock, advance: (ms: number) => (t += ms) };
     }
 
-    it('fresh acquire stamps nowFn time', async () => {
+    it('fresh acquire stamps the now clock', async () => {
       const { lock } = clockedLock('lock_test_acq_fresh');
       expect(await lock.tryAcquire('m', A, 5_000)).toBe(true);
       const s = await lock.inspect?.('m');

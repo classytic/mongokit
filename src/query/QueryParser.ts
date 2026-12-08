@@ -44,6 +44,7 @@
  */
 
 import { readPageRequest, URL_OPERATORS } from '@classytic/repo-core/query-parser';
+import { DEFAULT_MAX_LIMIT } from '../pagination/defaults.js';
 import { warn } from '../utils/logger.js';
 import { parseAggregation } from './parser/aggregation.js';
 import {
@@ -120,7 +121,7 @@ export class QueryParser {
       maxRegexLength: options.maxRegexLength ?? 500,
       maxSearchLength: options.maxSearchLength ?? 200,
       maxFilterDepth: options.maxFilterDepth ?? 10,
-      maxLimit: options.maxLimit ?? 1000,
+      maxLimit: options.maxLimit ?? DEFAULT_MAX_LIMIT,
       additionalDangerousOperators: options.additionalDangerousOperators ?? [],
       enableLookups: options.enableLookups ?? true,
       enableAggregations: options.enableAggregations ?? false,

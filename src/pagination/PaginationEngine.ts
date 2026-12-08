@@ -46,8 +46,8 @@ import type {
   PaginationConfig,
 } from '../types/pagination.js';
 import { createError } from '../utils/error.js';
-import { warn } from '../utils/logger.js';
-import { bindPaginationDefaults } from './defaults.js';
+import { warnOnce } from '../utils/logger.js';
+import { bindPaginationDefaults, DEFAULT_MAX_LIMIT } from './defaults.js';
 import { encodeCursor, resolveCursorFilter } from './utils/cursor.js';
 import {
   assertOffsetWithinCap,
@@ -244,7 +244,7 @@ export class PaginationEngine<TDoc = AnyDocument> {
     this.config = bindPaginationDefaults(
       {
         defaultLimit: config.defaultLimit ?? 10,
-        maxLimit: config.maxLimit ?? 100,
+        maxLimit: config.maxLimit ?? DEFAULT_MAX_LIMIT,
         deepPageThreshold: config.deepPageThreshold ?? 100,
         cursorVersion: config.cursorVersion ?? 1,
         minCursorVersion: config.minCursorVersion ?? 1,
@@ -543,8 +543,10 @@ export class PaginationEngine<TDoc = AnyDocument> {
         const indexFields = recommendKeysetIndex(filters, normalizedSort).map(
           ([f, dir]) => `${f}: ${dir}`,
         );
-        warn(
-          `[mongokit] Keyset pagination with filters [${filterKeys.join(', ')}] and sort [${effectiveSortFields.join(', ')}] ` +
+        // Once per (model, filter shape, sort, recommendation): this runs on every page.
+        warnOnce(
+          `keyset-index:${this.Model.modelName}:${filterKeys.join(',')}:${JSON.stringify(normalizedSort)}:${indexFields.join(',')}`,
+          `[mongokit] Keyset pagination on '${this.Model.modelName}' with filters [${filterKeys.join(', ')}] and sort [${effectiveSortFields.join(', ')}] ` +
             `has no matching schema-declared compound index. ` +
             `Without one, the tiebreaker forces a BLOCKING SORT over every matching row, on every page. ` +
             `Declare: { ${indexFields.join(', ')} }. ` +
@@ -690,7 +692,7 @@ export class PaginationEngine<TDoc = AnyDocument> {
     } = options;
     const qo = options.queryOptions ?? resolveQueryOptions('aggregate', options);
     // An offset page is only stable under a total order; a caller who knows it is total says so.
-    if (!options.sortIsTotal) warnIfSortNotTotal(this.Model.modelName, pipeline, warn);
+    if (!options.sortIsTotal) warnIfSortNotTotal(this.Model.modelName, pipeline);
 
     const sanitizedPage = validatePage(page, this.config);
     const sanitizedLimit = validateLimit(limit, this.config);

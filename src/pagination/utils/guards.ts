@@ -10,6 +10,7 @@ import type { HttpError } from '@classytic/repo-core/errors';
 import { CURSOR_ERROR_CODES } from '@classytic/repo-core/pagination';
 import type { SortSpec } from '../../types/core.js';
 import { createError } from '../../utils/error.js';
+import { warnOnce } from '../../utils/logger.js';
 
 export const PAGINATION_ERROR_CODES = {
   OFFSET_TOO_DEEP: 'mongokit.pagination.offset_too_deep',
@@ -130,21 +131,14 @@ function pipelineSortIsTotal(pipeline: readonly unknown[]): boolean {
   });
 }
 
-const warnedSortSites = new Set<string>();
-
 /** Warn once per call site (model + pipeline shape) that an offset aggregate page may repeat or skip rows. */
-export function warnIfSortNotTotal(
-  model: string,
-  pipeline: readonly unknown[],
-  warnFn: (m: string) => void,
-): void {
+export function warnIfSortNotTotal(model: string, pipeline: readonly unknown[]): void {
   if (pipelineSortIsTotal(pipeline)) return;
   const site = `${model}:${JSON.stringify(pipeline.map((s) => (s && typeof s === 'object' ? Object.keys(s) : s)))}:${JSON.stringify(
     pipeline.filter((s) => s && typeof s === 'object' && '$sort' in s),
   )}`;
-  if (warnedSortSites.has(site)) return;
-  warnedSortSites.add(site);
-  warnFn(
+  warnOnce(
+    `sort-not-total:${site}`,
     `[mongokit] aggregatePipelinePaginate on '${model}': the page sort is not provably total, so rows that tie ` +
       'can repeat or be skipped across pages. End the $sort on a key unique per output row, then pass ' +
       '`sortIsTotal: true` (or sort on _id with no $unwind/$group/_id rewrite before the sort).',

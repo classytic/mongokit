@@ -34,6 +34,7 @@ import {
 import type { Filter } from '@classytic/repo-core/filter';
 import { isFilter } from '@classytic/repo-core/filter';
 import { HOOK_PRIORITY as RC_HOOK_PRIORITY } from '@classytic/repo-core/hooks';
+import type { IdentityMapHandle, IdentityMapKit } from '@classytic/repo-core/identity-map';
 import type {
   AggregatePaginationResult,
   KeysetPaginationResult,
@@ -64,6 +65,7 @@ import {
   type BulkUpsertResult,
   bulkUpsertOptionsError,
   createDistributionGuard,
+  type PaginationParams,
   type PluginType as RcPluginType,
   RepositoryBase,
   type RetryPolicy,
@@ -100,7 +102,12 @@ import * as readActions from './actions/read.js';
 import * as updateActions from './actions/update.js';
 import { resolveMongoCapabilities } from './capabilities.js';
 import { compileFilterToMongo } from './filter/compile.js';
-import { ALL_OPERATIONS, OP_REGISTRY, operationsByPolicyKey } from './operations.js';
+import {
+  ALL_OPERATIONS,
+  MUTATING_OPERATIONS,
+  OP_REGISTRY,
+  operationsByPolicyKey,
+} from './operations.js';
 import { PaginationEngine } from './pagination/PaginationEngine.js';
 import { encodeCursor, resolveCursorFilter } from './pagination/utils/cursor.js';
 import {
@@ -184,15 +191,20 @@ import {
   parseDuplicateKeyError,
 } from './utils/error.js';
 import { DEFAULT_ID_CHUNK, idChunks } from './utils/id-chunks.js';
-import { getSchemaIdType, isValidIdForType } from './utils/id-resolution.js';
-import { warn } from './utils/logger.js';
+import {
+  canonicalMongoId,
+  clusterIdentity,
+  getSchemaIdType,
+  isValidIdForType,
+} from './utils/id-resolution.js';
+import { refuseIfVersion } from './utils/if-version.js';
+import { warn, warnOnce } from './utils/logger.js';
 
 /**
- * A CAS guard (`claim` / `claimVersion` `where`) as Mongo: Filter IR compiled, a plain
- * record (Mongo operators) as is. Spreading an IR node raw made the match require
- * `doc.op === 'eq'` — no document matched, and the miss read as a lost race.
+ * A filter input as Mongo: a Filter IR compiled, a plain record (Mongo operators) as is. A raw IR
+ * node spread into a query matches `doc.op === 'eq'`, so nothing matches and nothing says why.
  */
-function casGuard(where: FilterInput | undefined): Record<string, unknown> {
+function toMongoFilter(where: FilterInput | undefined): Record<string, unknown> {
   if (where === undefined) return {};
   return isFilter(where)
     ? (compileFilterToMongo(where) as Record<string, unknown>)
@@ -440,10 +452,23 @@ export interface TransitionMachine {
  * keeps working (an exact count is slower, never wrong); the log line is what
  * makes the one path that ignored the policy findable instead of mysterious.
  */
-function downgradeCappedCount(strategy: CountStrategy, where: string): CountStrategy {
+/** Operations whose `lean` defaults to `RepositoryOptions.lean` (`create` is not one). */
+const LEAN_DEFAULT_OPS: ReadonlySet<string> = new Set([
+  'getById',
+  'getByQuery',
+  'getOne',
+  'update',
+]);
+
+function downgradeCappedCount(
+  strategy: CountStrategy,
+  model: string,
+  where: string,
+): CountStrategy {
   if (strategy !== 'capped') return strategy;
-  warn(
-    `[mongokit] countStrategy 'capped' is not supported by ${where} — counting exactly. ` +
+  warnOnce(
+    `capped-downgrade:${model}:${where}`,
+    `[mongokit] countStrategy 'capped' is not supported by ${where} on '${model}' — counting exactly. ` +
       'Group counts are exact here: a bounded group count would need its own estimate flag. ' +
       'Use getAll()/aggregatePaginate() where a bounded count matters.',
   );
@@ -452,7 +477,8 @@ function downgradeCappedCount(strategy: CountStrategy, where: string): CountStra
 
 /** `Repository.getAll` parameters. */
 export type GetAllParams = {
-  filters?: Record<string, unknown>;
+  /** repo-core's: a Mongo record or a Filter IR; `_buildContext` compiles the IR before any hook runs. */
+  filters?: PaginationParams['filters'];
   sort?: SortSpec | string;
   cursor?: string;
   after?: string;
@@ -490,6 +516,8 @@ export class Repository<TDoc = unknown> extends RepositoryBase {
    * unchanged; nothing here constructs the handle.
    */
   declare cache?: RepositoryCacheHandle;
+  /** Set by `identityMapPlugin` (`@classytic/repo-core/identity-map`); its reads go through the unit's map. */
+  declare identityMap?: IdentityMapHandle;
 
   /**
    * Runtime capability descriptor required by `StandardRepo<TDoc>`
@@ -558,6 +586,8 @@ export class Repository<TDoc = unknown> extends RepositoryBase {
    * {@link ID_ADDRESSED_OPERATIONS}.
    */
   private readonly _guardIdAddressed: boolean = false;
+  /** `RepositoryOptions.lean`: the single-document read / update default. */
+  private readonly _leanDefault: boolean = false;
   /** This repository's own `queryDefaults` / `aggregateDefaults` (deployment ones fill the gaps). */
   private readonly _queryDefaults: { query?: QueryDefaults; aggregate?: AggregateDefaults };
 
@@ -600,6 +630,7 @@ export class Repository<TDoc = unknown> extends RepositoryBase {
     this.model = Model.modelName;
     this._pagination = new PaginationEngine(Model, paginationConfig);
     this.idField = options.idField ?? '_id';
+    this._leanDefault = options.lean ?? false;
     this.versionField = options.versionField ?? '__v';
     this.searchMode = options.searchMode ?? 'text';
     this.searchFields = options.searchFields;
@@ -661,6 +692,37 @@ export class Repository<TDoc = unknown> extends RepositoryBase {
         );
       }
     }
+  }
+
+  /**
+   * What `identityMapPlugin` needs from this repository: the collection's namespace, the canonical `_id`, the
+   * transaction attempt a session is in, the paths a full read omits, and the ops that write.
+   */
+  get identityMapKit(): IdentityMapKit {
+    const Model = this.Model;
+    const idType = getSchemaIdType(Model.schema);
+    const hiddenPaths = new Set<string>();
+    for (const [path, type] of Object.entries(Model.schema.paths)) {
+      if ((type as { options?: { select?: unknown } }).options?.select === false)
+        hiddenPaths.add(path);
+    }
+    return {
+      namespace: () => `${clusterIdentity(Model.db)}/${Model.db.name}.${Model.collection.name}`,
+      idField: '_id',
+      canonicalId: (value) => canonicalMongoId(value, idType),
+      transactionOf: (session) => {
+        const s = session as { inTransaction?: () => boolean; transaction?: object } | undefined;
+        if (!s || typeof s.inTransaction !== 'function' || !s.inTransaction() || !s.transaction)
+          return undefined;
+        const attempt = s.transaction;
+        return {
+          attempt,
+          active: () => s.transaction === attempt && (s.inTransaction?.() ?? false),
+        };
+      },
+      hiddenPaths,
+      writeOps: [...MUTATING_OPERATIONS, 'getOrCreate'],
+    };
   }
 
   /**
@@ -731,7 +793,6 @@ export class Repository<TDoc = unknown> extends RepositoryBase {
       }
     }
 
-    const warned = new Set<string>();
     const modelName = this.model;
 
     const checkFilter = (filter: unknown): void => {
@@ -754,10 +815,8 @@ export class Repository<TDoc = unknown> extends RepositoryBase {
         // matches against `address` (parent declared).
         const head = key.split('.')[0];
         if (declaredPaths.has(head) || declaredPaths.has(key)) continue;
-        const dedupeKey = `${modelName}.${key}`;
-        if (warned.has(dedupeKey)) continue;
-        warned.add(dedupeKey);
-        warn(
+        warnOnce(
+          `strict-query-strip:${modelName}.${key}`,
           `[mongokit] '${modelName}.${key}' filter key not on schema — strictQuery will silently strip it. ` +
             `Add the field to the schema, or use 'strict: false' / 'strictQuery: false' if you intend dynamic keys.`,
         );
@@ -1044,50 +1103,55 @@ export class Repository<TDoc = unknown> extends RepositoryBase {
       try {
         // Resolve idField: per-call override > repo config > default '_id'
         const effectiveIdField = options.idField ?? this.idField;
-
-        // Custom idField: query by that field instead of _id
-        if (effectiveIdField !== '_id') {
-          const result = await this._withResilience(context, () =>
-            readActions.getByQuery(
-              this.Model,
-              { [effectiveIdField]: id, ...(context.query || {}) },
-              { ...context, queryOptions: this._opts('read', context) },
-            ),
-          );
-          await this._emitHook('after:getById', { context, result });
-          return result;
-        }
-
-        // Validate id format before querying — avoids a DB round-trip for
-        // structurally invalid ids. Uses the id-resolution primitive to detect
-        // the schema's _id type (ObjectId / String / Number / UUID) so UUID
-        // and custom-ID schemas aren't rejected by an ObjectId-only check.
-        // MinimalRepo contract: miss → null. A structurally invalid id
-        // (wrong ObjectId shape, non-numeric for Number _id, etc.) is
-        // unambiguously a miss — there's no way that id could exist in
-        // the collection. Callers who want the legacy throw path opt in
-        // explicitly via `throwOnNotFound: true`.
         const wantsThrow = context.throwOnNotFound === true || options.throwOnNotFound === true;
-        const idType = getSchemaIdType(this.Model.schema);
-        if (!isValidIdForType(id, idType)) {
-          if (wantsThrow) throw createError(404, 'Document not found');
-          // A structural miss is still a RESULT: the after-hook must fire so a
-          // cache plugin releases its single-flight claim. Returning past it
-          // left the claim held and the next identical read waiting forever.
-          await this._emitHook('after:getById', { context, result: null });
-          return null;
-        }
 
-        const result = await this._withResilience(context, () =>
-          readActions.getById(this.Model, id, {
-            ...context,
-            queryOptions: this._opts('read', context),
-          }),
-        );
+        // The driver read alone; a miss is `null` here and the throw is decided once, below.
+        const fetch = async (): Promise<TDoc | null> => {
+          // Custom idField: query by that field instead of _id
+          if (effectiveIdField !== '_id') {
+            return this._withResilience(context, () =>
+              readActions.getByQuery(
+                this.Model,
+                { [effectiveIdField]: id, ...(context.query || {}) },
+                { ...context, throwOnNotFound: false, queryOptions: this._opts('read', context) },
+              ),
+            );
+          }
+          // A structurally invalid id (wrong ObjectId shape, non-numeric for a Number _id) cannot exist:
+          // a miss without a round trip. The after-hook still fires below, so a cache claim is released.
+          if (!isValidIdForType(id, getSchemaIdType(this.Model.schema))) return null;
+          return this._withResilience(context, () =>
+            readActions.getById(this.Model, id, {
+              ...context,
+              throwOnNotFound: false,
+              queryOptions: this._opts('read', context),
+            }),
+          );
+        };
+
+        // The unit of work's identity map, when one is installed and this is an identity read.
+        const plan = this.identityMap?.plan(context as Record<string, unknown>, {
+          field: effectiveIdField,
+          value: id,
+        });
+        let result: TDoc | null;
+        let fromIdentityMap = false;
+        if (plan) {
+          const read = await plan.read(fetch);
+          result = read.value as TDoc | null;
+          fromIdentityMap = read.hit;
+        } else {
+          result = await fetch();
+        }
         if (!result && wantsThrow) {
           throw createError(404, 'Document not found');
         }
-        await this._emitHook('after:getById', { context, result });
+        await this._emitHook(
+          'after:getById',
+          fromIdentityMap
+            ? { context, result, fromCache: true, fromIdentityMap: true }
+            : { context, result },
+        );
         return result;
       } catch (error) {
         await this._emitErrorHook('error:getById', { context, error });
@@ -1152,18 +1216,46 @@ export class Repository<TDoc = unknown> extends RepositoryBase {
     const unique = [...new Set(ids.map((id) => String(id)))].filter((id) =>
       isValidIdForType(id, idType),
     );
-    const byId = new Map<string, TDoc>();
-    const chunks = [...idChunks(unique, chunkSize)];
-    const load = async (chunk: string[]) => {
-      const docs = await this.findAll({ [field]: { $in: chunk } }, readOptions);
-      for (const d of docs) byId.set(String((d as Record<string, unknown>)[field]), d);
-    };
-    if (readOptions.session) {
-      for (const chunk of chunks) await load(chunk);
-    } else {
-      for (let i = 0; i < chunks.length; i += concurrency) {
-        await Promise.all(chunks.slice(i, i + concurrency).map(load));
+    const fetchAll = async (wanted: string[]): Promise<TDoc[]> => {
+      const out: TDoc[] = [];
+      const chunks = [...idChunks(wanted, chunkSize)];
+      const load = async (chunk: string[]) => {
+        out.push(...(await this.findAll({ [field]: { $in: chunk } }, readOptions)));
+      };
+      if (readOptions.session) {
+        for (const chunk of chunks) await load(chunk);
+      } else {
+        for (let i = 0; i < chunks.length; i += concurrency) {
+          await Promise.all(chunks.slice(i, i + concurrency).map(load));
+        }
       }
+      return out;
+    };
+    const byId = new Map<string, TDoc>();
+    // The unit's identity map serves the ids it holds and joins reads in flight; only the rest are fetched.
+    // The probe runs the read's policy hooks once (no driver call) so the key carries the branch and visibility.
+    const requested = { $in: unique };
+    const plan =
+      this.identityMap && readOptions.lean !== false && unique.length > 0
+        ? this.identityMap.planMany(
+            (await this._buildContext('findAll', {
+              query: { [field]: requested },
+              ...readOptions,
+              lean: true,
+            })) as Record<string, unknown>,
+            field,
+            requested,
+          )
+        : undefined;
+    if (plan) {
+      const rows = await plan.read(
+        unique,
+        async (missing) => (await fetchAll(missing)) as unknown as Record<string, unknown>[],
+      );
+      for (const row of rows.values()) byId.set(String(row[field]), row as TDoc);
+    } else {
+      for (const d of await fetchAll(unique))
+        byId.set(String((d as Record<string, unknown>)[field]), d);
     }
     return preserveOrder ? ids.map((id) => byId.get(String(id))) : byId;
   }
@@ -1192,6 +1284,36 @@ export class Repository<TDoc = unknown> extends RepositoryBase {
 
     // Use context.query (which may have been modified by plugins) instead of original query
     const finalQuery = context.query || query;
+    // A query on the id or a declared alias alone is an identity read: the unit's map answers it once.
+    const plan = this.identityMap?.plan(context as Record<string, unknown>);
+    if (plan) {
+      const wantsThrow = context.throwOnNotFound === true;
+      return this._composeMiddleware('getByQuery', context, async () => {
+        try {
+          const read = await plan.read(() =>
+            this._withResilience(context, () =>
+              readActions.getByQuery(this.Model, finalQuery, {
+                ...context,
+                throwOnNotFound: false,
+                queryOptions: this._opts('read', context),
+              }),
+            ),
+          );
+          const result = read.value as TDoc | null;
+          if (!result && wantsThrow) throw createError(404, 'Document not found');
+          await this._emitHook(
+            'after:getByQuery',
+            read.hit
+              ? { context, result, fromCache: true, fromIdentityMap: true }
+              : { context, result },
+          );
+          return result;
+        } catch (error) {
+          await this._emitErrorHook('error:getByQuery', { context, error });
+          throw this._handleError(error as Error);
+        }
+      });
+    }
     return this._runOp('getByQuery', context, () =>
       readActions.getByQuery(this.Model, finalQuery, {
         ...context,
@@ -1841,7 +1963,7 @@ export class Repository<TDoc = unknown> extends RepositoryBase {
       // unbounded historic behavior.
       const forwardedLimit =
         (context.limit as number | undefined) ?? params.limit ?? params.pagination?.limit;
-      return this.findAll(context.filters ?? params.filters ?? {}, {
+      return this.findAll(context.filters ?? toMongoFilter(params.filters), {
         ...options,
         sort: context.sort ?? params.sort,
         ...(typeof forwardedLimit === 'number' ? { limit: forwardedLimit } : {}),
@@ -1852,7 +1974,7 @@ export class Repository<TDoc = unknown> extends RepositoryBase {
     // and assemble pagination options. Each concern is a private method so
     // this orchestrator stays readable and each concern is independently
     // testable by subclasses or future extraction.
-    const filters = context.filters ?? params.filters ?? {};
+    const filters = context.filters ?? toMongoFilter(params.filters);
     const search = context.search; // read from context only — plugin clears honored
     const isNearQuery = hasNearOperator(filters);
     const sort = this._resolveSort(context, params, isNearQuery);
@@ -2541,7 +2663,7 @@ export class Repository<TDoc = unknown> extends RepositoryBase {
     // state field in `where` would be a wiring bug, but spreading id
     // last means a wiring bug can't silently break the CAS).
     const filter: Record<string, unknown> = {
-      ...casGuard(transition.where),
+      ...toMongoFilter(transition.where),
       [effectiveIdField]: id,
       [stateField]: fromSpec,
     };
@@ -3106,7 +3228,7 @@ export class Repository<TDoc = unknown> extends RepositoryBase {
     // value is required for the first-write CAS to work.
     const versionMatch = transition.from === undefined ? null : transition.from;
     const filter: Record<string, unknown> = {
-      ...casGuard(transition.where),
+      ...toMongoFilter(transition.where),
       [effectiveIdField]: id,
       [versionField]: versionMatch,
     };
@@ -3167,7 +3289,7 @@ export class Repository<TDoc = unknown> extends RepositoryBase {
     id: string | ObjectId,
     options: SessionOptions & {
       idField?: string;
-      mode?: 'hard' | 'soft';
+      mode?: 'hard' | 'soft' | undefined;
       /** Legacy opt-in: throw a 404 error on miss instead of returning `null`. */
       throwOnNotFound?: boolean;
     } = {},
@@ -3329,7 +3451,7 @@ export class Repository<TDoc = unknown> extends RepositoryBase {
   async deleteMany(
     filter: Record<string, unknown>,
     options: SessionOptions & {
-      mode?: 'hard' | 'soft';
+      mode?: 'hard' | 'soft' | undefined;
       [key: string]: unknown;
     } = {},
   ): Promise<DeleteManyResult> {
@@ -3911,6 +4033,7 @@ export class Repository<TDoc = unknown> extends RepositoryBase {
     const page = Math.max(1, finalReq.page ?? 1);
     const countStrategy = downgradeCappedCount(
       finalReq.countStrategy ?? this._pagination.config.defaultCountStrategy,
+      this.model,
       'aggregatePaginateIr',
     );
     const offset = (page - 1) * limit;
@@ -4402,6 +4525,7 @@ export class Repository<TDoc = unknown> extends RepositoryBase {
     // plugin-contributed ones (restore, getDeleted, lease, ...) — funnels
     // through this override, so the check covers the whole surface once.
     throwIfAborted((options as { signal?: AbortSignal }).signal);
+    refuseIfVersion(operation, options);
 
     // Coerce repo-core Filter IR nodes into MongoDB query objects at the
     // boundary. App code that imports `eq`, `and`, `in_` etc. from
@@ -4414,6 +4538,10 @@ export class Repository<TDoc = unknown> extends RepositoryBase {
     const normalized = this._normalizeFilterSlots(options as Record<string, unknown>);
     const base = (await super._buildContext(operation, {
       ...normalized,
+      // Resolved before the hooks, so the identity map and cache plugins key on the same answer.
+      ...(LEAN_DEFAULT_OPS.has(operation) && normalized.lean === undefined
+        ? { lean: this._leanDefault }
+        : {}),
       ...this._sharedReadSeams(operation, normalized),
     })) as RepositoryContext;
     // Shard-key guard runs AFTER the before-hooks so it sees the POST-POLICY
@@ -4569,7 +4697,8 @@ export class Repository<TDoc = unknown> extends RepositoryBase {
     const explicitSort = (context.sort ?? params.sort) as SortSpec | string | undefined;
     if (isNearQuery) {
       if (explicitSort !== undefined) {
-        warn(
+        warnOnce(
+          `near-sort-dropped:${this.model}:${JSON.stringify(explicitSort)}`,
           `[mongokit] Repository "${this.model}" dropping explicit sort (${JSON.stringify(
             explicitSort,
           )}) because the filter contains $near / $nearSphere. MongoDB forbids explicit sort with $near. Use [withinRadius] instead of [near] if you need a custom sort.`,

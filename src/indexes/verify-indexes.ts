@@ -25,9 +25,19 @@
  * Sibling of `query/primitives/indexes`, which reads DECLARATIONS only and
  * touches no connection. This module is the live comparison.
  */
+import { ALL_OPERATIONS } from '../operations.js';
+import type { Plugin, RepositoryInstance } from '../types/repository.js';
+import { warn } from '../utils/logger.js';
+import { type CollectionLister, collectionExists } from './collection-exists.js';
 
-/** The slice of a Mongoose-like connection this needs. Structural on purpose. */
-export interface IndexVerifiableConnection {
+export type { CollectionLister, Cursorish } from './collection-exists.js';
+
+/**
+ * The slice of a Mongoose-like connection this needs. Structural on purpose. With `db` or
+ * `listCollections` present, a missing collection is found by listing, not by a failing
+ * `listIndexes` (a server error closes the connection on Firestore).
+ */
+export interface IndexVerifiableConnection extends CollectionLister {
   modelNames(): string[];
   model(name: string): IndexVerifiableModel;
 }
@@ -175,6 +185,10 @@ export async function verifyIndexes(
     // Several live indexes may share keys (different collation / partial filter), so keep them all.
     let existing: Map<string, Array<Record<string, unknown>>>;
     let existingText: Map<string, Array<Record<string, unknown>>>;
+    if ((await collectionExists(connection, model.collection.name)) === false) {
+      report.unreadable.push(name);
+      continue;
+    }
     try {
       const live = await model.collection.listIndexes().toArray();
       existing = new Map();
@@ -187,8 +201,8 @@ export async function verifyIndexes(
         map.set(k, [...(map.get(k) ?? []), index]);
       }
     } catch {
-      // Collection not created yet — its declared indexes ARE missing, but that
-      // is indistinguishable from an empty deployment, so report it separately
+      // Collection not created yet (or no permission) — its declared indexes ARE missing,
+      // but that is indistinguishable from an empty deployment, so report it separately
       // rather than as drift somebody has to chase.
       report.unreadable.push(name);
       continue;
@@ -238,4 +252,88 @@ export function formatIndexReport(report: IndexVerifyReport): string {
   ];
   if (report.unreadable.length > 0) parts.push(`unreadable: ${report.unreadable.length}`);
   return `[index-check] ${parts.join(' — ')}`;
+}
+
+export interface IndexCheckPluginOptions {
+  /** Receives the report after it is logged; once per model per process. */
+  onReport?: (report: IndexVerifyReport) => void;
+}
+
+/** Models already checked in this process: N repositories over one model check it once. */
+const checkedModels = new WeakSet<object>();
+
+type CheckedModel = IndexVerifiableModel & {
+  modelName: string;
+  db: CollectionLister & { db?: CollectionLister['db'] };
+};
+
+/**
+ * OPT-IN. On a repository's first operation, compare its model's declared indexes with
+ * the server's ({@link verifyIndexes}) and warn once about any declared but not built.
+ *
+ * The keyset index warning reads DECLARATIONS only: an index declared with
+ * `schema.index()` but never built (`autoIndex: false`, no deploy step) silences it while
+ * the server does a COLLSCAN and an in-memory SORT. This asks the server. Fire-and-forget:
+ * the operation never waits for it; a failed check is a warning. Read-only, like
+ * `verifyIndexes`; prefer calling `verifyIndexes(connection)` once at boot where you can.
+ */
+export function indexCheckPlugin(options: IndexCheckPluginOptions = {}): Plugin {
+  return {
+    name: 'index-check',
+    apply(repo: RepositoryInstance): void {
+      let started = false;
+      const kick = (): void => {
+        if (started) return;
+        started = true;
+        void runIndexCheck(repo.Model as unknown as CheckedModel, options);
+      };
+      for (const op of ALL_OPERATIONS) repo.on(`before:${op}`, kick);
+    },
+  };
+}
+
+async function runIndexCheck(model: CheckedModel, options: IndexCheckPluginOptions): Promise<void> {
+  if (checkedModels.has(model)) return;
+  checkedModels.add(model);
+  const conn = model.db;
+  try {
+    const report = await verifyIndexes({
+      get db() {
+        return conn.db;
+      },
+      ...(typeof conn.listCollections === 'function'
+        ? { listCollections: conn.listCollections.bind(conn) }
+        : {}),
+      modelNames: () => [model.modelName],
+      model: () => model,
+    });
+    const describe = (label: string, list: MissingIndex[]) =>
+      list.length > 0 ? [`${label}: ${list.map((m) => m.key).join(', ')}`] : [];
+    const parts = [
+      ...describe('missing unique', report.missingUnique),
+      ...describe('missing', report.missingRegular),
+      ...describe('built differently', report.incompatible),
+    ];
+    if (report.unreadable.length > 0) {
+      warn(
+        `[mongokit] indexCheckPlugin: '${model.modelName}' (collection '${model.collection.name}'): ` +
+          'the collection does not exist yet or its indexes are unreadable, so its declared indexes ' +
+          'could not be verified.',
+      );
+    } else if (parts.length > 0) {
+      warn(
+        `[mongokit] indexCheckPlugin: '${model.modelName}' (collection '${model.collection.name}') ` +
+          `declares indexes the database does not have — ${parts.join('; ')}. Queries that need them ` +
+          'scan the collection and sort in memory; a missing unique index admits duplicates. Build ' +
+          'them in a deploy step (createIndexes / syncIndexes).',
+      );
+    }
+    options.onReport?.(report);
+  } catch (err) {
+    warn(
+      `[mongokit] indexCheckPlugin: could not verify the indexes of '${model.modelName}': ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+    );
+  }
 }

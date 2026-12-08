@@ -20,7 +20,7 @@ Mongoose 9 repositories implementing repo-core StandardRepo. Skill: skills/mongo
 | Atomic counter in your own collection | `createSequenceCounter` |
 | Counter that resets per civil year in a time zone | `getNextPeriodSequence` |
 | Worker lease with clock and attempts cap | `leasePlugin` |
-| Check declared vs built indexes | `verifyIndexes` from `@classytic/mongokit/indexes` |
+| Check declared vs built indexes | `verifyIndexes`, `indexCheckPlugin` from `@classytic/mongokit/indexes` |
 | Tenant-led indexes on a schema | `injectTenantField` from `@classytic/mongokit/tenant` |
 | Query timeout, read concern, profiler comment | `configureQueryDefaults` |
 | Drop the per-page count | `configurePaginationDefaults` |

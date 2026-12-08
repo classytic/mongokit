@@ -19,12 +19,12 @@ describe('validateKeysetSort — mixed directions', () => {
     expect(validateKeysetSort({ score: 1, _id: -1 })).toEqual({ score: 1, _id: -1 });
   });
 
-  it('an absent _id still follows the primary field — unchanged for every existing caller', () => {
+  it("an absent _id takes the LAST key's direction (the offset rule)", () => {
     expect(validateKeysetSort({ createdAt: -1 })).toEqual({ createdAt: -1, _id: -1 });
     expect(validateKeysetSort({ priority: 1, createdAt: -1 })).toEqual({
       priority: 1,
       createdAt: -1,
-      _id: 1,
+      _id: -1,
     });
   });
 
