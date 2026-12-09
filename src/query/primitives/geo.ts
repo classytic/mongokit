@@ -31,9 +31,9 @@ export function isGeoOperator(operator: string): operator is GeoOperator {
 
 /**
  * Parse a comma-separated coordinate list into numbers, validating each value
- * is a finite number. Returns null on any parse failure — callers must treat
- * null as "drop this filter entirely" rather than substituting defaults
- * (which would silently widen the query).
+ * is a finite number. Returns null on any parse failure; the parser refuses
+ * the clause with a 400 under every `invalidInput` policy, because dropping a
+ * geo filter or substituting defaults would widen the query.
  */
 export function parseCoordinateList(raw: unknown): number[] | null {
   if (typeof raw !== 'string' && !Array.isArray(raw)) return null;
@@ -50,9 +50,8 @@ export function parseCoordinateList(raw: unknown): number[] | null {
 /**
  * Validate a [lng, lat] pair against MongoDB's accepted ranges.
  * Longitude: [-180, 180]. Latitude: [-90, 90]. Out-of-range coordinates
- * return false so the parser can drop the filter — emitting a $near query
- * with `coordinates: [999, 40]` would either error inside Mongo or worse,
- * silently behave unexpectedly.
+ * return false so the parser refuses the clause with a 400; a $near with
+ * `coordinates: [999, 40]` would error inside Mongo or match the wrong area.
  */
 export function isValidLngLat(lng: number, lat: number): boolean {
   return lng >= -180 && lng <= 180 && lat >= -90 && lat <= 90;
@@ -64,7 +63,7 @@ export function isValidLngLat(lng: number, lat: number): boolean {
  *   [lng, lat]                — proximity sort, no distance bound
  *   [lng, lat, maxDistance]   — proximity sort within `maxDistance` meters
  *
- * Returns null on any validation failure (drop the filter).
+ * Returns null on any validation failure; the parser refuses the clause.
  */
 export function buildNearFilter(
   variant: 'near' | 'nearSphere',
@@ -118,7 +117,7 @@ export function buildWithinRadiusFilter(coords: number[]): Record<string, unknow
  * Build a `$geoWithin: $box` filter from a 4-element coordinate list:
  *   [minLng, minLat, maxLng, maxLat]
  *
- * Returns null on any validation failure (drop the filter).
+ * Returns null on any validation failure; the parser refuses the clause.
  */
 export function buildGeoWithinBoxFilter(coords: number[]): Record<string, unknown> | null {
   if (coords.length !== 4) return null;
@@ -232,7 +231,8 @@ export function hasNearOperator(filters: unknown): boolean {
  * High-level entry point: given an operator name and the raw value from the
  * URL, return the MongoDB filter for that field — or null if the operator is
  * not a geo operator (caller should fall through to normal handling) or the
- * value is invalid (caller should drop the filter).
+ * value is invalid (the parser refuses the clause with a 400, even under
+ * `invalidInput: 'drop'`).
  */
 export function parseGeoFilter(operator: string, raw: unknown): Record<string, unknown> | null {
   if (!isGeoOperator(operator)) return null;

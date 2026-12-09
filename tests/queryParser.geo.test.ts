@@ -58,6 +58,18 @@ let PlaceModel: mongoose.Model<IPlace>;
 let repo: Repository<IPlace>;
 let parser: QueryParser;
 
+function expectGeo400(fn: () => unknown): void {
+  let caught: { status?: number; code?: string } | undefined;
+  try {
+    fn();
+  } catch (error) {
+    caught = error as { status?: number; code?: string };
+  }
+  expect(caught, 'expected the parser to refuse the geo clause').toBeDefined();
+  expect(caught?.status).toBe(400);
+  expect(caught?.code).toBe('INVALID_QUERY_INPUT');
+}
+
 // Real coordinates around Manhattan for predictable geo math.
 const TIMES_SQUARE: [number, number] = [-73.9857, 40.7589];
 const STATUE_OF_LIBERTY: [number, number] = [-74.0445, 40.6892];
@@ -70,8 +82,7 @@ beforeAll(async () => {
   PlaceModel = mongoose.model<IPlace>('GeoPlace', PlaceSchema);
   await PlaceModel.createIndexes();
   repo = new Repository(PlaceModel);
-  // drop mode: invalid geo input warn-drops (throw mode 400s — covered in
-  // queryParser.invalidInput.test.ts)
+  // drop mode: other invalid input warn-drops, invalid geo input still 400s
   parser = new QueryParser({ invalidInput: 'drop', schema: PlaceSchema });
 });
 
@@ -137,24 +148,28 @@ describe('QueryParser geo: URL → MongoDB query shape', () => {
   });
 
   it('rejects coordinates outside lng [-180,180] / lat [-90,90] range', () => {
-    const parsed = parser.parse({ 'location[near]': '999,40.7589,5000' });
-    // Invalid input must NOT silently produce a $near with garbage — drop it.
-    expect(parsed.filters.location).toBeUndefined();
+    expectGeo400(() => parser.parse({ 'location[near]': '999,40.7589,5000' }));
   });
 
   it('rejects non-numeric coordinates without crashing', () => {
-    const parsed = parser.parse({ 'location[near]': 'foo,bar,baz' });
-    expect(parsed.filters.location).toBeUndefined();
+    expectGeo400(() => parser.parse({ 'location[near]': 'foo,bar,baz' }));
   });
 
   it('rejects too few coordinates for $near (needs at least lng,lat)', () => {
-    const parsed = parser.parse({ 'location[near]': '-73.9857' });
-    expect(parsed.filters.location).toBeUndefined();
+    expectGeo400(() => parser.parse({ 'location[near]': '-73.9857' }));
   });
 
   it('rejects $geoWithin with the wrong number of coordinates', () => {
-    const parsed = parser.parse({ 'location[geoWithin]': '-74,40.7,-73.9' });
-    expect(parsed.filters.location).toBeUndefined();
+    expectGeo400(() => parser.parse({ 'location[geoWithin]': '-74,40.7,-73.9' }));
+  });
+
+  // Dropping a geo clause can only widen the result, so `invalidInput: 'drop'` refuses it too.
+  it("refuses unparseable geo under invalidInput: 'drop' while still dropping other bad input", () => {
+    expectGeo400(() => parser.parse({ 'location[near]': 'abc' }));
+    expectGeo400(() => parser.parse({ 'location[withinRadius]': 'abc', name: 'Times Square' }));
+    expectGeo400(() => parser.parse({ or: [{ 'location[near]': 'abc' }, { name: 'LAX Airport' }] }));
+    const parsed = parser.parse({ 'name[$where]': '1', 'location[near]': '-73.9857,40.7589,5000' });
+    expect(parsed.filters.location).toBeDefined();
   });
 });
 

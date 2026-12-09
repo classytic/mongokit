@@ -189,6 +189,7 @@ import {
   createError,
   isDuplicateKeyError as isDuplicateKeyErrorUtil,
   parseDuplicateKeyError,
+  parseUnavailableError,
 } from './utils/error.js';
 import { DEFAULT_ID_CHUNK, idChunks } from './utils/id-chunks.js';
 import {
@@ -5031,6 +5032,9 @@ export class Repository<TDoc = unknown> extends RepositoryBase {
     // MongoDB E11000 duplicate key → 409
     const duplicateErr = parseDuplicateKeyError(error);
     if (duplicateErr) return duplicateErr;
+    // Primary lost / election / network drop → 503 + Retry-After (typed, retryable), not a 500.
+    const unavailableErr = parseUnavailableError(error);
+    if (unavailableErr) return unavailableErr;
     // Already an HttpError (from createError or plugins)
     if ((error as HttpError).status && error.message) return error as HttpError;
     return createError(500, error.message || 'Internal Server Error');

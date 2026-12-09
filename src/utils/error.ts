@@ -89,6 +89,113 @@ export function isDuplicateKeyError(err: unknown): boolean {
   return false;
 }
 
+/**
+ * Driver error classes that mean "no usable server right now": no primary
+ * selectable, the connection dropped or timed out, the pool was cleared by a
+ * failover, the client is not (or no longer) connected. Matched by `name`,
+ * so a second copy of the driver in the tree is classified the same way.
+ */
+const UNAVAILABLE_ERROR_NAMES: ReadonlySet<string> = new Set([
+  'MongoServerSelectionError',
+  'MongooseServerSelectionError',
+  'MongoNetworkError',
+  'MongoNetworkTimeoutError',
+  'MongoPoolClearedError',
+  'MongoNotConnectedError',
+  'MongoTopologyClosedError',
+]);
+
+/**
+ * Server error codes of a replica-set state change or shutdown: the node that
+ * answered is not (or no longer) the primary, or is going away. Retrying the
+ * same request after the election succeeds.
+ */
+const UNAVAILABLE_SERVER_CODES: ReadonlySet<number> = new Set([
+  6, // HostUnreachable
+  7, // HostNotFound
+  89, // NetworkTimeout
+  91, // ShutdownInProgress
+  189, // PrimarySteppedDown
+  9001, // SocketException
+  10107, // NotWritablePrimary
+  11600, // InterruptedAtShutdown
+  11602, // InterruptedDueToReplStateChange
+  13435, // NotPrimaryNoSecondaryOk
+  13436, // NotPrimaryOrSecondary
+]);
+
+const UNAVAILABLE_CODE_NAMES: ReadonlySet<string> = new Set([
+  'HostUnreachable',
+  'HostNotFound',
+  'NetworkTimeout',
+  'ShutdownInProgress',
+  'PrimarySteppedDown',
+  'SocketException',
+  'NotWritablePrimary',
+  'InterruptedAtShutdown',
+  'InterruptedDueToReplStateChange',
+  'NotPrimaryNoSecondaryOk',
+  'NotPrimaryOrSecondary',
+]);
+
+/** Seconds a client should wait before retrying after {@link isMongoUnavailableError} (a typical election). */
+export const DB_UNAVAILABLE_RETRY_AFTER_SECONDS = 2;
+
+/**
+ * Boolean classifier: true when `err` says the database is TRANSIENTLY
+ * unreachable (primary lost, election in progress, network drop, pool
+ * cleared, shutdown) — the request is fine and the same request will succeed
+ * once a primary is back. Structural only: the error's class `name`, its
+ * numeric server `code` / `codeName`, or the driver's `RetryableWriteError`
+ * label. Never reads the message text.
+ *
+ * Deliberately excludes `TransientTransactionError` /
+ * `UnknownTransactionCommitResult` (the transaction runner retries those and
+ * must receive them untouched), `MongoOperationTimeoutError` (a `timeoutMS`
+ * expiry whose write may have committed), WriteConflict (112) and
+ * ExceededTimeLimit (262) — none of those is "the database is down".
+ */
+export function isMongoUnavailableError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as {
+    name?: unknown;
+    code?: unknown;
+    codeName?: unknown;
+    errorLabels?: unknown;
+    hasErrorLabel?: unknown;
+  };
+  if (typeof e.name === 'string' && UNAVAILABLE_ERROR_NAMES.has(e.name)) return true;
+  if (typeof e.code === 'number' && UNAVAILABLE_SERVER_CODES.has(e.code)) return true;
+  if (typeof e.codeName === 'string' && UNAVAILABLE_CODE_NAMES.has(e.codeName)) return true;
+  if (Array.isArray(e.errorLabels) && e.errorLabels.includes('RetryableWriteError')) return true;
+  if (typeof e.hasErrorLabel === 'function') {
+    try {
+      const hasLabel = e.hasErrorLabel as (label: string) => boolean;
+      return hasLabel.call(err, 'RetryableWriteError') === true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+/**
+ * Convert a transient database outage ({@link isMongoUnavailableError}) into
+ * a 503 HttpError with repo-core's `service_unavailable` code and a
+ * `retryAfter` hint in seconds (arc writes it as `Retry-After`). The driver
+ * error stays on `cause` for logs; its message (host names, replica-set
+ * topology) never becomes the wire message. Returns `null` for anything else.
+ */
+export function parseUnavailableError(error: unknown): HttpError | null {
+  if (!isMongoUnavailableError(error)) return null;
+  const httpError = createError(503, 'Database temporarily unavailable; retry shortly', {
+    code: 'service_unavailable',
+  }) as HttpError & { retryAfter?: number; cause?: unknown };
+  httpError.retryAfter = DB_UNAVAILABLE_RETRY_AFTER_SECONDS;
+  httpError.cause = error;
+  return httpError;
+}
+
 /** Options for parseDuplicateKeyError */
 export interface ParseDuplicateKeyOptions {
   /**

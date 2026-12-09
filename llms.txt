@@ -12,6 +12,7 @@ Mongoose 9 repositories implementing repo-core StandardRepo. Skill: skills/mongo
 | Optimistic lock | `repo.claimVersion` |
 | Atomic multi-write | `withTransaction`, `batchTransaction` |
 | Duplicate key error | `isDuplicateKeyError` |
+| Database down / primary lost (typed 503) | `isMongoUnavailableError`, `parseUnavailableError` |
 | Search as you type | `searchMode: 'prefix'`, `searchKeysPath`, `rebuildSearchKeys` |
 | Outbox table | `createOutboxRepository` from `@classytic/mongokit/outbox` |
 | Idempotency claims | `createIdempotencyStore` from `@classytic/mongokit/idempotency` |

@@ -16,6 +16,11 @@ adhering to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Unreleased
 
+### 3.50.0 — 2026-12-09
+
+- A transient database outage is a typed, retryable 503, not a generic 500. `_handleError` (every repository method) maps a lost primary to 503 `service_unavailable` (repo-core `ERROR_CODES.UNAVAILABLE`, kind `unavailable`) with `retryAfter: 2` (seconds; arc's error handler sends it as `Retry-After`) and the driver error on `cause`; the driver message (hosts, replica-set names) is not the wire message. Matched structurally, never by message: class name (`MongoServerSelectionError`, `MongooseServerSelectionError`, `MongoNetworkError`, `MongoNetworkTimeoutError`, `MongoPoolClearedError`, `MongoNotConnectedError`, `MongoTopologyClosedError`), server code (`NotWritablePrimary` 10107, `PrimarySteppedDown` 189, `InterruptedDueToReplStateChange` 11602, `InterruptedAtShutdown` 11600, `ShutdownInProgress` 91, `NotPrimaryNoSecondaryOk` 13435, `NotPrimaryOrSecondary` 13436, `HostUnreachable` 6, `HostNotFound` 7, `NetworkTimeout` 89, `SocketException` 9001) or the `RetryableWriteError` label. Runs after the transaction short-circuit: `TransientTransactionError` / `UnknownTransactionCommitResult` and `MongoOperationTimeoutError` still pass through unchanged, and WriteConflict / ExceededTimeLimit are not matched. New exports: `isMongoUnavailableError`, `parseUnavailableError`, `DB_UNAVAILABLE_RETRY_AFTER_SECONDS`. Consumer action: a client or test that expected 500 during a failover now gets 503 with `Retry-After` (retry the same request). Found by the IMS load lab I2b (a killed primary gave 21 generic 500s). Test: `tests/unit/mongo-unavailable-error.test.ts`.
+- A geo clause (`[near]`, `[nearSphere]`, `[geoWithin]`, `[withinRadius]`) with unparseable or out-of-range coordinates is refused with a 400 (`INVALID_QUERY_INPUT`) under every `invalidInput` policy, `'drop'` included; dropping it could only widen the result. Consumer action: a client that relied on a bad geo param being ignored must send valid coordinates or omit it. Test: `tests/queryParser.geo.test.ts`.
+
 ### 3.49.0 — 2026-12-09
 
 - Peer `@classytic/repo-core` >=0.41.0 (`UnsupportedOptionError`, lock `now`, identity map write-through).

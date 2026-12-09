@@ -82,3 +82,4 @@ OBSERVABILITY 300, DEFAULT 500). `before:*` handlers may mutate `context.data` a
 
 Repo errors are `HttpError` shaped (`status`, `code`, `meta`, `duplicate`, `validationErrors`); see skill `repo-core`.
 `isDuplicateKeyError(err)` and `parseDuplicateKeyError(err)` (field names only unless `exposeValues`) classify E11000.
+A lost primary (server selection, network drop, pool cleared, NotWritablePrimary, PrimarySteppedDown, InterruptedDueToReplStateChange, shutdown, `RetryableWriteError`) is a 503 `service_unavailable` with `retryAfter` (seconds; arc sends `Retry-After`), not a 500; `isMongoUnavailableError(err)` and `parseUnavailableError(err)` are the classifier and the converter (structural, never message text).

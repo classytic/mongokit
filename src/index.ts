@@ -442,7 +442,14 @@ export type {
   UpdateWithValidationResult,
 } from './types/type-utils.js';
 export type { CreateErrorOptions, ParseDuplicateKeyOptions } from './utils/error.js';
-export { createError, isDuplicateKeyError, parseDuplicateKeyError } from './utils/error.js';
+export {
+  createError,
+  DB_UNAVAILABLE_RETRY_AFTER_SECONDS,
+  isDuplicateKeyError,
+  isMongoUnavailableError,
+  parseDuplicateKeyError,
+  parseUnavailableError,
+} from './utils/error.js';
 // Utilities
 export {
   createFieldPreset,

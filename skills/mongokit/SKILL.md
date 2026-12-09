@@ -21,6 +21,7 @@ Repository layer over Mongoose with the shared `StandardRepo<TDoc>` contract. Mi
 | Compare-and-set on a version stamp | `repo.claimVersion` |
 | Multi-document atomic write | `withTransaction`, `batchTransaction`, `repo.withTransaction` |
 | Duplicate key (E11000) detection | `isDuplicateKeyError` |
+| Primary lost / election (503 `service_unavailable`, `retryAfter`) | `isMongoUnavailableError` |
 | URL query string to filter, sort, page, populate | `QueryParser` |
 | Indexed search-as-you-type | `searchMode: 'prefix'`, `searchKeysPath`, `searchKeysIndex`, `rebuildSearchKeys` |
 | Transactional outbox table and repo | `createOutboxRepository` (`/outbox`) |

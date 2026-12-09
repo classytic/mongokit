@@ -14,7 +14,7 @@ import {
   readFilterClauses,
 } from '@classytic/repo-core/query-parser';
 import { compileFilterToMongo } from '../../filter/compile.js';
-import { GEO_OPERATORS, parseGeoFilter } from '../primitives/geo.js';
+import { GEO_OPERATORS, isGeoOperator, parseGeoFilter } from '../primitives/geo.js';
 import type { ParserRuntime } from './runtime.js';
 import type { FilterQuery } from './types.js';
 
@@ -129,7 +129,8 @@ function compileExtension(
       }
     }
   } catch (error) {
-    if (!(error instanceof QueryGrammarError) || rt.options.invalidInput !== 'drop') throw error;
+    // A geo clause narrows by location; dropping it can only widen the result, so it refuses under every policy.
+    if (!(error instanceof QueryGrammarError) || rt.options.invalidInput !== 'drop' || isGeoOperator(clause.op)) throw error;
     rt.reject(error.message);
     return undefined;
   }
