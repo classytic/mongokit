@@ -16,6 +16,12 @@ adhering to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Unreleased
 
+### 3.50.1 — 2026-12-10
+
+- Peers `better-auth` >=1.7.30, `mongoose` >=9.13.4.
+
+- Peer `mongodb-memory-server` >=12.0.0 (testkit; was >=11.3.0), dev pin >=12.0.0. 12.0.0 defaults to MongoDB 8.3.16; the suites pin 9.0.4 with `MONGOMS_VERSION` in `vitest.config.ts`.
+
 ### 3.50.0 — 2026-12-09
 
 - A transient database outage is a typed, retryable 503, not a generic 500. `_handleError` (every repository method) maps a lost primary to 503 `service_unavailable` (repo-core `ERROR_CODES.UNAVAILABLE`, kind `unavailable`) with `retryAfter: 2` (seconds; arc's error handler sends it as `Retry-After`) and the driver error on `cause`; the driver message (hosts, replica-set names) is not the wire message. Matched structurally, never by message: class name (`MongoServerSelectionError`, `MongooseServerSelectionError`, `MongoNetworkError`, `MongoNetworkTimeoutError`, `MongoPoolClearedError`, `MongoNotConnectedError`, `MongoTopologyClosedError`), server code (`NotWritablePrimary` 10107, `PrimarySteppedDown` 189, `InterruptedDueToReplStateChange` 11602, `InterruptedAtShutdown` 11600, `ShutdownInProgress` 91, `NotPrimaryNoSecondaryOk` 13435, `NotPrimaryOrSecondary` 13436, `HostUnreachable` 6, `HostNotFound` 7, `NetworkTimeout` 89, `SocketException` 9001) or the `RetryableWriteError` label. Runs after the transaction short-circuit: `TransientTransactionError` / `UnknownTransactionCommitResult` and `MongoOperationTimeoutError` still pass through unchanged, and WriteConflict / ExceededTimeLimit are not matched. New exports: `isMongoUnavailableError`, `parseUnavailableError`, `DB_UNAVAILABLE_RETRY_AFTER_SECONDS`. Consumer action: a client or test that expected 500 during a failover now gets 503 with `Retry-After` (retry the same request). Found by the IMS load lab I2b (a killed primary gave 21 generic 500s). Test: `tests/unit/mongo-unavailable-error.test.ts`.

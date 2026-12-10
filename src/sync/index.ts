@@ -750,10 +750,17 @@ export function createChangeLogStore(
             ],
             session,
           )
-          .exec()) as Array<{ staged: Array<Record<string, unknown>>; numbered: Array<Record<string, unknown>> }>;
+          .exec()) as Array<{
+          staged: Array<Record<string, unknown>>;
+          numbered: Array<Record<string, unknown>>;
+        }>;
         const staged = both
           ? both.staged[0]
-          : ((await pending.findOne(filter, null, session).sort({ _id: -1 }).lean().exec()) as Record<string, unknown> | null);
+          : ((await pending
+              .findOne(filter, null, session)
+              .sort({ _id: -1 })
+              .lean()
+              .exec()) as Record<string, unknown> | null);
         if (staged) return { ...toEntry({ ...staged, seq: 0 }), cursor: '' };
         if (both) return both.numbered[0] ? toEntry(both.numbered[0]) : null;
       }

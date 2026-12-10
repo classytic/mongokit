@@ -130,7 +130,12 @@ function compileExtension(
     }
   } catch (error) {
     // A geo clause narrows by location; dropping it can only widen the result, so it refuses under every policy.
-    if (!(error instanceof QueryGrammarError) || rt.options.invalidInput !== 'drop' || isGeoOperator(clause.op)) throw error;
+    if (
+      !(error instanceof QueryGrammarError) ||
+      rt.options.invalidInput !== 'drop' ||
+      isGeoOperator(clause.op)
+    )
+      throw error;
     rt.reject(error.message);
     return undefined;
   }

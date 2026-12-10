@@ -2,6 +2,9 @@ import path from 'node:path';
 import { cpus } from 'node:os';
 import { defineConfig } from 'vitest/config';
 
+// Every suite runs on this MongoDB (the commerce floor, be-prod MONGODB_FLOOR.testBinary), never mongodb-memory-server's own default.
+process.env.MONGOMS_VERSION = '9.0.4';
+
 /**
  * Vitest config — tiered per packages/testing-infrastructure.md.
  *
