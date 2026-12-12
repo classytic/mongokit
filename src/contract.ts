@@ -14,10 +14,8 @@
 import type { StandardRepo } from '@classytic/repo-core/repository';
 import type { Repository } from './Repository.js';
 
+/** Errors on its own line when `T` is not assignable to `U`; a conditional type resolving to `never` would not. */
+type Satisfies<T extends U, U> = T;
+
 // biome-ignore lint/correctness/noUnusedVariables: compile-time contract check — see file-level JSDoc.
-type _ConformanceCheck<TDoc> =
-  StandardRepo<TDoc> extends never
-    ? never
-    : Repository<TDoc> extends StandardRepo<TDoc>
-      ? true
-      : never;
+type _ConformanceCheck<TDoc> = Satisfies<Repository<TDoc>, StandardRepo<TDoc>>;
