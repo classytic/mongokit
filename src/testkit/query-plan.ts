@@ -104,9 +104,9 @@ export interface PlannedCommand {
   indexes: string[][];
 }
 
-type PlanNode = Record<string, unknown>;
+export type PlanNode = Record<string, unknown>;
 
-function collectPlanNodes(node: unknown, out: PlanNode[]): void {
+export function collectPlanNodes(node: unknown, out: PlanNode[]): void {
   if (Array.isArray(node)) {
     for (const n of node) collectPlanNodes(n, out);
     return;
@@ -131,7 +131,7 @@ function explainable(command: Record<string, unknown>): Record<string, unknown> 
  * What to send to `explain` for one recorded command. The server explains an `update` / `delete`
  * of ONE statement only, so a bulk command becomes one explain per statement.
  */
-function explainTargets(c: RecordedCommand): Record<string, unknown>[] {
+export function explainTargets(c: RecordedCommand): Record<string, unknown>[] {
   const base = explainable(c.command);
   const list = c.name === 'update' ? 'updates' : c.name === 'delete' ? 'deletes' : undefined;
   if (list === undefined) return [base];

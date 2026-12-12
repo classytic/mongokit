@@ -28,6 +28,7 @@ makes a missing plugin a boot error instead of a tenant leak.
 | `observabilityPlugin` | timing, metrics, slow-op callback |
 | `elasticSearchPlugin` | delegate `search` to Elasticsearch |
 | `searchKeysPlugin` | prefix keys (installed by `searchMode: 'prefix'`) |
+| `slugPlugin` | unique slug from `sourceField` (`slugify` required, e.g. `createSlugifier()` from `@classytic/primitives/slug`; `scope`, `updateOnChange`, `collision: 'counter' \| 'short-id'`, `reserved`); needs a unique index on scope + slug, retries a lost race, keeps a caller's slug verbatim |
 
 Counters: `getNextSequence(key, inc, connection, session)` uses `_mongokit_counters`; `createSequenceCounter({ connection, collection })`
 binds `next`, `read`, `ensureAtLeast` (each with an optional session) to your own collection name; `sequentialId` / `dateSequentialId` take `counterCollection` for the same collection.

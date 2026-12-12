@@ -24,6 +24,7 @@ export const MONGOKIT_PLUGIN_NAMES = {
   multiTenant: 'multi-tenant',
   observability: 'observability',
   searchKeys: 'search-keys',
+  slug: 'slug',
   softDelete: 'softDelete',
   subdocument: 'subdocument',
   timestamp: 'timestamp',

@@ -160,6 +160,12 @@ export interface PaginationConfig {
    * given. Default: undefined (the sort-based auto-detection above).
    */
   defaultMode?: 'offset' | 'keyset';
+  /**
+   * Explain each list query shape once (per process) and warn when the winning plan has a `COLLSCAN` or a
+   * blocking `SORT`, naming the ESR + `_id` index that serves it. Default: on under
+   * `NODE_ENV=development`, else off; `MONGOKIT_PLAN_ADVISOR=1|0` overrides. See `docs/pagination.md`.
+   */
+  planAdvisor?: boolean | import('../pagination/plan-advisor.js').PlanAdvisorOptions;
 }
 
 /** MongoDB collation options for locale-aware string comparison */
@@ -250,7 +256,24 @@ export interface KeysetPaginationOptions extends BasePaginationOptions {
   before?: string;
   /** Sort is required for keyset pagination */
   sort: SortSpec;
+  /**
+   * OPT-IN count beside a cursor page. Absent (the default) = no count: `hasMore` comes from fetching
+   * `limit + 1` rows, and a cursor list never pays a count it did not ask for (the repository's
+   * `defaultCountStrategy` does NOT apply here). When set, the page carries `total`, `totalIsEstimate`
+   * and `countedAt`, counted over the filter WITHOUT the cursor position (the whole list, not what is
+   * left). `capped` with no filter answers from collection metadata.
+   */
+  countStrategy?: CountStrategy;
+  /** Ceiling for `countStrategy: 'capped'` / `'cached'`. See {@link OffsetPaginationOptions.countLimit}. */
+  countLimit?: number;
 }
+
+/** Fields a keyset page carries only when a count was asked for (`countStrategy`). */
+export type KeysetCountExtras = {
+  total?: number;
+  totalIsEstimate?: boolean;
+  countedAt?: Date | null;
+};
 
 /** Aggregate pagination options */
 export interface AggregatePaginationOptions {

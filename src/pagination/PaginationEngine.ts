@@ -40,6 +40,7 @@ import type {
   AggregatePaginationOptions,
   CountStrategy,
   CursorSecret,
+  KeysetCountExtras,
   KeysetPaginationOptions,
   MongokitPageExtras,
   OffsetPaginationOptions,
@@ -48,7 +49,9 @@ import type {
 import { createError } from '../utils/error.js';
 import { warnOnce } from '../utils/logger.js';
 import { bindPaginationDefaults, DEFAULT_MAX_LIMIT } from './defaults.js';
-import { encodeCursor, resolveCursorFilter } from './utils/cursor.js';
+import { advisePage, type PlanAdvisorOptions, planAdvisorEnabled } from './plan-advisor.js';
+import { encodeCursor, resolveCursorSegments } from './utils/cursor.js';
+import type { KeysetSegment } from './utils/filter.js';
 import {
   assertOffsetWithinCap,
   cursorScope,
@@ -61,6 +64,7 @@ import {
   readSchemaIndexes,
   recommendKeysetIndex,
   type SchemaIndexTuple,
+  sortIsTotalByUniqueIndex,
 } from './utils/index-hint.js';
 import {
   calculateSkip,
@@ -163,6 +167,7 @@ interface ResolvedPaginationConfig {
   defaultMode: 'offset' | 'keyset' | undefined;
   maxOffset: number;
   countCacheTtlMs: number;
+  planAdvisor: boolean | PlanAdvisorOptions | undefined;
 }
 
 /** The library's ceiling when a deployment names none. GitHub shows `1000+`; Elasticsearch stops at 10000. */
@@ -255,6 +260,76 @@ export class PaginationEngine<TDoc = AnyDocument> {
     );
   }
 
+  /**
+   * The sort an offset page sends: the caller's, ALWAYS ending in the unique `_id` tiebreaker (the last
+   * key's direction), so the sort is a total order and pages partition the rows. MongoDB's `$sort` is not
+   * stable: rows that tie on a non-unique key come back in any order, so without the tiebreaker the same
+   * row can appear on two pages and another on none (docs/pagination.md, "Total order").
+   *
+   * The cost of the tiebreaker is an index question, not a sort question: `{ status: 1, reportedAt: -1 }`
+   * serves `{ reportedAt: -1 }` but not `{ reportedAt: -1, _id: -1 }`, and the planner then reads and sorts
+   * every matching row in memory (IMS lab S1, 2026-12-12: 128 examined for 21 returned). The fix is the
+   * index (`{ status: 1, reportedAt: -1, _id: -1 }`, ESR ending in `_id`), never dropping the tiebreaker.
+   * When no schema-declared index serves the page, say once which one would (outside `NODE_ENV=test`).
+   */
+  private _offsetSort(filters: Record<string, unknown>, sort: SortSpec): SortSpec {
+    const indexes = this._getSchemaIndexes();
+    // A sort a declared unique index already makes total needs no `_id` (and `_id` would stop that index
+    // serving it): `{ seq: 1 }` within one `incidentId` under a unique `{ incidentId: 1, seq: 1 }`.
+    if (
+      Object.keys(sort).length > 0 &&
+      sortIsTotalByUniqueIndex(indexes, filters, sort as Record<string, 1 | -1>)
+    ) {
+      return sort;
+    }
+    const withId = withIdTiebreak(sort);
+    if (process.env.NODE_ENV === 'test') return withId;
+    const { equality } = classifyFilterFields(filters);
+    // `{ _id }` alone with no equality filter is served by the built-in `_id_` index.
+    if (equality.length === 0 && Object.keys(withId).join() === '_id') return withId;
+    if (hasCompatibleKeysetIndex(indexes, equality, withId as Record<string, 1 | -1>))
+      return withId;
+    const recommended = recommendKeysetIndex(filters, withId as Record<string, 1 | -1>).map(
+      ([f, dir]) => `${f}: ${dir}`,
+    );
+    warnOnce(
+      `offset-index:${this.Model.modelName}:${equality.join(',')}:${JSON.stringify(withId)}`,
+      `[mongokit] '${this.Model.modelName}' lists with filters [${equality.join(', ')}] sorted by ` +
+        `${JSON.stringify(withId)} and no schema-declared index serves that sort (the _id tiebreaker included): ` +
+        `every page reads and sorts every matching row. Declare: { ${recommended.join(', ')} }` +
+        (Object.keys(sort).join() === 'createdAt'
+          ? ' (no sort was asked for: -createdAt is the repository default; pass a sort an index serves).'
+          : '.') +
+        ' (Collection-level indexes created outside the schema are not visible here.)',
+    );
+    return withId;
+  }
+
+  /** Hand one executed page to the plan advisor (no-op unless enabled; never inside a transaction). */
+  private _advise(
+    mode: 'offset' | 'keyset',
+    baseFilter: Record<string, unknown>,
+    continuation: boolean,
+    sort: SortSpec | undefined,
+    session: unknown,
+    explain: () => Promise<unknown>,
+  ): void {
+    const option = this.config.planAdvisor;
+    if (!sort || session || !planAdvisorEnabled(option)) return;
+    advisePage(
+      {
+        model: this.Model.modelName,
+        collection: this.Model.collection.collectionName,
+        mode,
+        baseFilter,
+        continuation,
+        sort: sort as Record<string, 1 | -1>,
+        explain,
+      },
+      typeof option === 'object' ? option : {},
+    );
+  }
+
   /** Memoized schema index lookup — avoids re-walking schema on every stream(). */
   private _getSchemaIndexes(): SchemaIndexTuple[] {
     if (this._cachedSchemaIndexes !== null) return this._cachedSchemaIndexes;
@@ -320,12 +395,22 @@ export class PaginationEngine<TDoc = AnyDocument> {
     }
     // No sort for `$near` (the server's implicit distance order forbids one); otherwise the
     // caller's sort plus a unique `_id` tiebreaker, so pages partition the rows.
-    if (sort) query = query.sort(withIdTiebreak(sort));
+    const sentSort = sort ? this._offsetSort(filters as Record<string, unknown>, sort) : undefined;
+    if (sentSort) query = query.sort(sentSort);
     query = query.skip(skip).limit(sanitizedLimit + 1);
     if (collation) query = query.collation(collation);
     if (session) query = query.session(session as ClientSession);
     if (hint) query = query.hint(hint);
     applyToQuery(query, qo);
+    const explainPage = () => {
+      let q = this.Model.find(filters as Record<string, unknown>)
+        .sort(sentSort as SortSpec)
+        .skip(skip)
+        .limit(sanitizedLimit + 1);
+      if (collation) q = q.collation(collation);
+      if (hint) q = q.hint(hint);
+      return q.explain('executionStats');
+    };
 
     const countTarget = (countFilters ?? filters) as Record<string, unknown>;
     const hasFilters = Object.keys(countTarget).length > 0;
@@ -362,6 +447,14 @@ export class PaginationEngine<TDoc = AnyDocument> {
       runCount = async () => at(await this.Model.estimatedDocumentCount(), true);
     } else if (countStrategy === 'none') {
       runCount = async () => ({ total: 0, totalIsEstimate: true, countedAt: null });
+    } else if (countStrategy === 'capped' && !hasFilters && !session && !collation && !hint) {
+      // No filter: the collection's own count (metadata, O(1)) instead of `countDocuments({})`, which
+      // reads every document up to the cap on every page (IMS lab S1, 2026-12-12: an unfiltered list of
+      // 400 rows examined all 400 per page, and would read 10,000 per page at the cap).
+      runCount = async () => {
+        const total = await this.Model.estimatedDocumentCount();
+        return at(Math.min(total, ceiling), total >= ceiling);
+      };
     } else if (countStrategy === 'capped' || (countStrategy === 'cached' && session)) {
       // `.limit(n)` on a count is the server's own ceiling: O(n), exact below it.
       runCount = async () => {
@@ -388,6 +481,14 @@ export class PaginationEngine<TDoc = AnyDocument> {
       ? [await query.exec(), await runCount()]
       : await Promise.all([query.exec(), runCount()]);
     const { total, totalIsEstimate, countedAt } = counted;
+    this._advise(
+      'offset',
+      filters as Record<string, unknown>,
+      false,
+      sentSort,
+      session,
+      explainPage,
+    );
 
     const totalPages = countStrategy === 'none' ? 0 : calculateTotalPages(total, sanitizedLimit);
     const hasNext = data.length > sanitizedLimit;
@@ -467,7 +568,9 @@ export class PaginationEngine<TDoc = AnyDocument> {
    *   limit: 20
    * });
    */
-  async stream(options: KeysetPaginationOptions): Promise<KeysetPaginationResult<TDoc>> {
+  async stream(
+    options: KeysetPaginationOptions,
+  ): Promise<KeysetPaginationResult<TDoc, KeysetCountExtras>> {
     const {
       filters = {},
       sort,
@@ -574,34 +677,83 @@ export class PaginationEngine<TDoc = AnyDocument> {
     // A cursor is a position within THIS collection + filter (tenant scope included) + collation.
     const scope = cursorScope(this.Model.collection.collectionName, filters, collation);
 
-    if (cursor) {
-      query = resolveCursorFilter(
-        cursor,
-        normalizedSort,
-        this.config.cursorVersion,
-        query,
-        this.config.minCursorVersion,
-        querySort,
-        scope,
-        this.config.cursorSecret,
-      );
-    }
+    // The continuation as ordered segments: ONE (the cascade) unless the cursor holds null at a sort key
+    // followed by another, where the server's merge would misorder missing against null (`buildKeysetSegments`).
+    const segments: KeysetSegment[] = cursor
+      ? resolveCursorSegments(
+          cursor,
+          normalizedSort,
+          this.config.cursorVersion,
+          query,
+          this.config.minCursorVersion,
+          querySort,
+          scope,
+          this.config.cursorSecret,
+        )
+      : [{ filter: query, sort: querySort }];
 
     const effectiveSelect = ensureKeysetSelectIncludesCursorFields(select, normalizedSort);
 
-    let mongoQuery = this.Model.find(query).lean<TDoc[]>(lean);
-    if (effectiveSelect) mongoQuery = mongoQuery.select(effectiveSelect);
-    if (populate && (Array.isArray(populate) ? populate.length : populate)) {
-      // Support string, string[], PopulateOptions, or PopulateOptions[]
-      mongoQuery = mongoQuery.populate(populate as Parameters<typeof mongoQuery.populate>[0]);
-    }
-    mongoQuery = mongoQuery.sort(querySort).limit(sanitizedLimit + 1);
-    if (collation) mongoQuery = mongoQuery.collation(collation);
-    if (session) mongoQuery = mongoQuery.session(session as ClientSession);
-    if (hint) mongoQuery = mongoQuery.hint(hint);
-    applyToQuery(mongoQuery, qo);
+    const segmentQuery = (segment: KeysetSegment, limit: number) => {
+      let q = this.Model.find(segment.filter as Record<string, unknown>).lean<TDoc[]>(lean);
+      if (effectiveSelect) q = q.select(effectiveSelect);
+      if (populate && (Array.isArray(populate) ? populate.length : populate)) {
+        // Support string, string[], PopulateOptions, or PopulateOptions[]
+        q = q.populate(populate as Parameters<typeof q.populate>[0]);
+      }
+      q = q.sort(segment.sort).limit(limit);
+      if (collation) q = q.collation(collation);
+      if (session) q = q.session(session as ClientSession);
+      if (hint) q = q.hint(hint);
+      applyToQuery(q, qo);
+      return q;
+    };
+    const fetchRows = async () => {
+      const out: unknown[] = [];
+      for (const segment of segments) {
+        const need = sanitizedLimit + 1 - out.length;
+        if (need <= 0) break;
+        out.push(...((await segmentQuery(segment, need).exec()) as unknown[]));
+      }
+      return out;
+    };
+    const lastSegment = segments[segments.length - 1] as KeysetSegment;
+    query = lastSegment.filter as Record<string, unknown>;
 
-    const data = (await mongoQuery.exec()) as (TDoc & Record<string, unknown>)[];
+    // A count only when asked for: hasMore comes from the extra row, never from a total.
+    const countStrategy = options.countStrategy;
+    const runCount =
+      countStrategy && countStrategy !== 'none'
+        ? () =>
+            this._keysetCount(
+              filters as Record<string, unknown>,
+              countStrategy,
+              options.countLimit ?? this.config.defaultCountLimit,
+              session,
+              collation,
+              hint,
+              qo,
+            )
+        : undefined;
+    const [rows, counted] = session
+      ? [await fetchRows(), runCount ? await runCount() : undefined]
+      : await Promise.all([fetchRows(), runCount ? runCount() : undefined]);
+    const data = rows as (TDoc & Record<string, unknown>)[];
+    this._advise(
+      'keyset',
+      filters as Record<string, unknown>,
+      Boolean(cursor),
+      querySort,
+      session,
+      () => {
+        let q = this.Model.find(query)
+          .sort(lastSegment.sort)
+          .limit(sanitizedLimit + 1);
+        if (collation) q = q.collation(collation);
+        if (hint) q = q.hint(hint);
+        return q.explain('executionStats');
+      },
+    );
 
     // The extra row answers "is there another page IN THE DIRECTION WE WALKED".
     const moreThatWay = data.length > sanitizedLimit;
@@ -645,7 +797,60 @@ export class PaginationEngine<TDoc = AnyDocument> {
       hasPrev,
       // Walking backward, the page's last row in the caller's order is still data[length - 1].
       end: mint(data[data.length - 1]),
+      ...(counted ?? {}),
     };
+  }
+
+  /**
+   * The opt-in count of a keyset page, over the filter WITHOUT the cursor position. Same strategies as the
+   * offset path; `capped` / `estimated` with no filter read the collection metadata (O(1)).
+   */
+  private async _keysetCount(
+    filters: Record<string, unknown>,
+    strategy: CountStrategy,
+    countLimit: number,
+    session: unknown,
+    collation: KeysetPaginationOptions['collation'],
+    hint: KeysetPaginationOptions['hint'],
+    qo: ReturnType<typeof resolveQueryOptions>,
+  ): Promise<KeysetCountExtras> {
+    const ceiling = resolveCountLimit(countLimit);
+    const unfiltered = Object.keys(filters).length === 0 && !session && !collation && !hint;
+    const at = (total: number, totalIsEstimate: boolean) => ({
+      total,
+      totalIsEstimate,
+      countedAt: new Date(),
+    });
+    if ((strategy === 'estimated' || strategy === 'capped') && unfiltered) {
+      const total = await this.Model.estimatedDocumentCount();
+      return strategy === 'capped'
+        ? at(Math.min(total, ceiling), total >= ceiling)
+        : at(total, true);
+    }
+    const countQuery = (bounded: boolean) => {
+      const q = this.Model.countDocuments(filters).session(
+        (session ?? null) as ClientSession | null,
+      );
+      if (bounded) q.limit(ceiling);
+      if (collation) q.collation(collation);
+      if (hint) q.hint(hint);
+      applyToQuery(q, qo);
+      return q.exec();
+    };
+    if (strategy === 'cached' && !session) {
+      const key = cursorScope(
+        this.Model.collection.collectionName,
+        [filters, ceiling, hint ?? null],
+        collation,
+      );
+      return {
+        ...(await this._countMemo().get({ key, run: () => countQuery(true) })),
+        totalIsEstimate: true,
+      };
+    }
+    if (strategy === 'exact' || strategy === 'estimated') return at(await countQuery(false), false);
+    const total = await countQuery(true);
+    return at(total, total >= ceiling);
   }
 
   /**

@@ -60,7 +60,6 @@ export default defineConfig({
           // Vitest 4 pool rework: former poolOptions.forks.{min,max}Forks
           // are now the top-level minWorkers/maxWorkers.
           pool: 'forks',
-          minWorkers: 1,
           maxWorkers: forks,
         },
       },
@@ -86,7 +85,6 @@ export default defineConfig({
           hookTimeout: 60_000,
           globalSetup: ['./tests/_shared/global-setup.ts'],
           pool: 'forks',
-          minWorkers: 1,
           maxWorkers: forks,
         },
       },

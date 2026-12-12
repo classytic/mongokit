@@ -144,3 +144,83 @@ export function buildKeysetFilter(
   if (orConditions.length === 0) return combine(baseFilters, { _id: { $in: [] } });
   return combine(baseFilters, { $or: orConditions });
 }
+
+/** One query of a keyset continuation: run in order, each filling what the previous left of the page. */
+export interface KeysetSegment {
+  filter: FilterQuery<AnyDocument>;
+  sort: SortSpec;
+}
+
+/**
+ * The continuation after a cursor as ORDERED query segments, correct where MongoDB's merge is not.
+ *
+ * The cascade `$or` (`buildKeysetFilter`) is answered by the planner with one index scan per branch and a
+ * `SORT_MERGE` of their outputs. Each scan orders null and missing values as equal (the documented sort
+ * order), but the merge compares documents and puts a MISSING value BEFORE null (observed on MongoDB 9.0.4;
+ * `tests/integration/pagination-total-order.test.ts`). When the cursor holds null at a sort position that
+ * has later positions, every branch after it shares that null prefix, and rows where the field is missing
+ * jump ahead of rows where it is null: a page repeats rows and the walk skips others.
+ *
+ * So a null at position p (not the last) splits the continuation in two:
+ *   1. the rest of the cursor's null group: the prefix PINNED by equality (`fields 0..p`), sorted by the
+ *      remaining keys only (the merge never compares the pinned ones; an equality prefix leaves the index
+ *      serving that sort), split again recursively at the next null;
+ *   2. the rows after the group: the cascade branches at positions 0..p, full sort (they never share a
+ *      null prefix).
+ * Segment 1 rows all sort before segment 2 rows. A cursor with no such null is ONE segment, the cascade.
+ */
+export function buildKeysetSegments(
+  baseFilters: FilterQuery<AnyDocument>,
+  sort: SortSpec,
+  cursorId: ObjectId | string,
+  cursorValues: Record<string, unknown>,
+): KeysetSegment[] {
+  const fields = Object.keys(sort).filter((k) => k !== '_id');
+  const isNull = (v: unknown) => v === null || v === undefined;
+  // A null at the LAST key needs no split: only the `_id` tie branch shares that prefix.
+  const p = fields.findIndex((f, i) => i < fields.length - 1 && isNull(cursorValues[f]));
+  if (p === -1) {
+    return [
+      {
+        filter: buildKeysetFilter(
+          baseFilters,
+          sort,
+          cursorValues[fields[0] as string],
+          cursorId,
+          fields.length > 1 ? { ...cursorValues } : undefined,
+        ),
+        sort,
+      },
+    ];
+  }
+
+  // 1. The rest of the null group at p, sorted by what follows p.
+  const pinned: Record<string, unknown> = {};
+  for (let j = 0; j <= p; j++)
+    pinned[fields[j] as string] = cursorValues[fields[j] as string] ?? null;
+  const restSort: SortSpec = {};
+  for (const key of Object.keys(sort).slice(p + 1)) restSort[key] = sort[key] as 1 | -1;
+  if (!('_id' in restSort)) restSort._id = (sort._id ?? 1) as 1 | -1;
+  const restValues: Record<string, unknown> = {};
+  for (const f of fields.slice(p + 1)) restValues[f] = cursorValues[f];
+  const group = buildKeysetSegments(combine(baseFilters, pinned), restSort, cursorId, restValues);
+
+  // 2. The rows after the group: branches 0..p of the cascade.
+  const branches: Record<string, unknown>[] = [];
+  for (let i = 0; i <= p; i++) {
+    const field = fields[i] as string;
+    const prefix: Record<string, unknown> = {};
+    for (let j = 0; j < i; j++)
+      prefix[fields[j] as string] = cursorValues[fields[j] as string] ?? null;
+    const operator = sort[field] === 1 ? '$gt' : '$lt';
+    for (const range of afterValue(operator, cursorValues[field])) {
+      branches.push({ ...prefix, [field]: range });
+    }
+  }
+  if (branches.length === 0) return group;
+  const after =
+    branches.length === 1
+      ? combine(baseFilters, branches[0] as Record<string, unknown>)
+      : combine(baseFilters, { $or: branches });
+  return [...group, { filter: after, sort }];
+}

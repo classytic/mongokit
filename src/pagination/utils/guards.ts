@@ -17,6 +17,8 @@ export const PAGINATION_ERROR_CODES = {
   /** repo-core's shared cursor vocabulary (one code set across kits and merged cursors). */
   CURSOR_INVALID: CURSOR_ERROR_CODES.INVALID,
   CURSOR_SCOPE_MISMATCH: CURSOR_ERROR_CODES.SCOPE_MISMATCH,
+  /** A keyset sort key holds an array, a subdocument or Binary: no cursor can order it. */
+  CURSOR_UNSUPPORTED_SORT_VALUE: 'mongokit.pagination.cursor_unsupported_sort_value',
 } as const;
 
 /** Refuse an offset page whose skip exceeds the cap: the scan cost grows with the skip. */
@@ -51,6 +53,23 @@ export function invalidCursor(message: string): HttpError {
   return createError(400, `Invalid cursor: ${message}`, {
     code: PAGINATION_ERROR_CODES.CURSOR_INVALID,
   });
+}
+
+/**
+ * A keyset sort key holding a value no cursor predicate can order: an array (multikey: the sort takes the
+ * min or max element, `$gt` matches any element), a subdocument, Binary. Values only by TYPE, never content.
+ */
+export function unsupportedSortValue(field: string, value: unknown): HttpError {
+  const kind = Array.isArray(value)
+    ? 'an array'
+    : ((value as { _bsontype?: string } | null)?._bsontype ?? typeof value);
+  return createError(
+    400,
+    `Keyset pagination cannot sort on '${field}': a row holds ${kind}, and a cursor can only order ` +
+      'null/missing, numbers, strings, dates, ObjectIds, Decimal128 and booleans (one type per field). ' +
+      'Sort on a scalar field, or page with offset.',
+    { code: PAGINATION_ERROR_CODES.CURSOR_UNSUPPORTED_SORT_VALUE, meta: { field } },
+  );
 }
 
 export function cursorScopeMismatch(): HttpError {

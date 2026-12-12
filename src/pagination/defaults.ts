@@ -51,6 +51,7 @@ import type { CountStrategy, PaginationConfig } from '../types/pagination.js';
 /** The default page cap of BOTH the query parser and the repository: two defaults would let the lower win silently. */
 export const DEFAULT_MAX_LIMIT = 100;
 
+import type { PlanAdvisorOptions } from './plan-advisor.js';
 import type { CursorSecret } from './utils/cursor-signing.js';
 
 /**
@@ -100,6 +101,11 @@ export interface PaginationDefaults {
    * remaining callers fail loudly instead of quietly costing a scan.
    */
   maxPage?: number;
+  /**
+   * See {@link PaginationConfig.planAdvisor}: explain each list shape once and warn when its plan scans or
+   * sorts in memory. Default: on under `NODE_ENV=development`, else off (`MONGOKIT_PLAN_ADVISOR=1|0` overrides).
+   */
+  planAdvisor?: boolean | PlanAdvisorOptions;
 }
 
 /**
@@ -178,6 +184,7 @@ function stripUndefined(input: PaginationDefaults): PaginationDefaults {
   if (input.maxPage !== undefined) out.maxPage = input.maxPage;
   if (input.maxOffset !== undefined) out.maxOffset = input.maxOffset;
   if (input.countCacheTtlMs !== undefined) out.countCacheTtlMs = input.countCacheTtlMs;
+  if (input.planAdvisor !== undefined) out.planAdvisor = input.planAdvisor;
   return out;
 }
 
@@ -197,6 +204,7 @@ export function bindPaginationDefaults<T extends object>(resolved: T, config: Pa
   define(resolved, 'maxPage', config.maxPage, 10_000);
   define(resolved, 'maxOffset', config.maxOffset, 100_000);
   define(resolved, 'countCacheTtlMs', config.countCacheTtlMs, 30_000);
+  define(resolved, 'planAdvisor', config.planAdvisor, undefined);
   return resolved;
 }
 

@@ -342,3 +342,38 @@ export {
   type RecordedCommand,
   recordCommands,
 } from './query-plan.js';
+
+// ─── Passive plan watch + command counter (dev / test only) ──────────────────
+
+export {
+  countCommands,
+  type QueryPlanViolation,
+  type QueryPlanWatch,
+  type QueryShapeStats,
+  shapeOf,
+  type WatchQueryPlansOptions,
+  watchQueryPlans,
+} from './plan-watch.js';
+
+// ─── One shared test MongoDB per machine (dev-infra), a database per run + worker ───
+
+export {
+  DEV_MONGO_START_HINT,
+  DEV_MONGO_URI,
+  type DropTestDatabasesOptions,
+  dropTestDatabases,
+  isMongoReachable,
+  type SharedTestMongo,
+  type SharedTestMongoOptions,
+  sharedMongoUri,
+  sharedTestMongo,
+  TEST_MEMORY_CACHE_GB,
+  type TestDatabase,
+  type TestMongoMode,
+  testDatabaseName,
+  testDatabaseStartedAt,
+  testMongoMode,
+  testRunId,
+  useTestDatabase,
+  withDatabase,
+} from './shared-db.js';

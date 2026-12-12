@@ -14,8 +14,8 @@ import {
   resolveCursorSecrets,
   verifySignature,
 } from './cursor-signing.js';
-import { buildKeysetFilter } from './filter.js';
-import { cursorScopeMismatch, invalidCursor } from './guards.js';
+import { buildKeysetFilter, buildKeysetSegments, type KeysetSegment } from './filter.js';
+import { cursorScopeMismatch, invalidCursor, unsupportedSortValue } from './guards.js';
 
 /**
  * Encodes document values and sort metadata into a base64 cursor token
@@ -38,6 +38,13 @@ export function encodeCursor(
 ): string {
   const primaryValue = readSortValue(doc, primaryField);
   const idValue = doc._id;
+  // A value the predicate cannot order (an array: the sort uses its min or max element while `$lt`
+  // matches ANY element; a subdocument; Binary) would mint a cursor that skips or repeats rows.
+  // Refuse it at the page that would mint it, naming the field.
+  for (const field of [...Object.keys(sort).filter((k) => k !== '_id'), '_id']) {
+    const value = field === '_id' ? idValue : readSortValue(doc, field);
+    if (getValueType(value) === 'unknown') throw unsupportedSortValue(field, value);
+  }
 
   // Build compound sort values for multi-field keyset
   const sortFields = Object.keys(sort).filter((k) => k !== '_id');
@@ -232,6 +239,8 @@ function isDecimal(value: unknown): value is { toString(): string } {
  */
 function serializeValue(value: unknown): string | number | boolean | null {
   if (value === null || value === undefined) return null;
+  // JSON has no NaN / Infinity (`JSON.stringify(Infinity)` is `null`): keep them as text, `Number()` reads them back.
+  if (typeof value === 'number' && !Number.isFinite(value)) return String(value);
   if (value instanceof Date) return value.toISOString();
   if (value instanceof mongoose.Types.ObjectId) return value.toString();
   if (isDecimal(value)) return value.toString();
@@ -298,4 +307,29 @@ export function resolveCursorFilter(
   // Validated against the minting sort, built in the walking direction.
   validateCursorSort(cursor.sort, sort);
   return buildKeysetFilter(baseFilters, buildSort, cursor.value, cursor.id, cursor.values);
+}
+
+/**
+ * {@link resolveCursorFilter} as ordered query segments (`buildKeysetSegments`): one segment unless the
+ * cursor holds null at a sort key followed by another, where MongoDB's `SORT_MERGE` would misorder
+ * missing against null. Same validation, same refusals.
+ */
+export function resolveCursorSegments(
+  after: string,
+  sort: SortSpec,
+  cursorVersion: number,
+  baseFilters: Record<string, unknown>,
+  minCursorVersion: number,
+  buildSort: SortSpec,
+  scope: string,
+  secret?: CursorSecret,
+): KeysetSegment[] {
+  const cursor = decodeCursor(after, secret);
+  if (cursor.scope !== scope) throw cursorScopeMismatch();
+  validateCursorVersion(cursor.version, cursorVersion, minCursorVersion);
+  validateCursorSort(cursor.sort, sort);
+  const fields = Object.keys(buildSort).filter((k) => k !== '_id');
+  const values: Record<string, unknown> =
+    cursor.values ?? (fields.length === 1 ? { [fields[0] as string]: cursor.value } : {});
+  return buildKeysetSegments(baseFilters, buildSort, cursor.id, values);
 }

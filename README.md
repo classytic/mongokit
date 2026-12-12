@@ -222,6 +222,39 @@ import { indexCheckPlugin } from '@classytic/mongokit/indexes';
 const repo = new Repository(Order, [indexCheckPlugin()]); // warns once per model if a declared index is not built
 ```
 
+### Performance rules
+
+Measured on a real app (IMS lab S1, 2026-12-12): one list endpoint sorted on an unindexed default
+and a few unindexed filters made 1,900 documents examined per request for 140 returned.
+
+1. **Every filter and sort a resource exposes has an index**, shaped `{ equality fields, sort field, _id }`.
+   That includes the default sort: with no `sort`, `getAll` sorts by `-createdAt`. If no index serves
+   it, every page reads and sorts every matching row. Set the resource's default sort to an indexed
+   field, or index `createdAt`. Declare them with `declareListIndexes(schema, { scope, filters, sorts })`
+   and build them at boot with `ensureDeclaredIndexes(connection)` when `autoIndex` is off. The full
+   pagination standard (total order, cursors, counts, offset caps, the plan advisor): `docs/pagination.md`.
+2. **No count on infinite lists.** The default `exact` count walks every match on every page. Use
+   `countStrategy: 'none'` (feeds, "load more"), `'capped'` or `'cached'`; deployment-wide with
+   `configurePaginationDefaults`.
+3. **Project and stay lean.** Read the fields the response needs (`select`, a driver `projection`),
+   lean by default on lists.
+4. **Batch fan-out.** One notification row per recipient is one `insertMany` / `bulkWrite`
+   (`ordered: false`), not one round trip per recipient; read a recipient set once per event, not once
+   per recipient.
+5. **Check it in CI, not in production.** `assertQueryPlan` (one call) and `watchQueryPlans` (everything
+   a suite or a local load run sends, raw driver calls included) from `@classytic/mongokit/testkit` flag
+   a `COLLSCAN`, a blocking `SORT`, or documents examined above 10x documents returned. Both need a
+   connection opened with `{ monitorCommands: true }` and cost nothing unless called.
+
+```ts
+import { watchQueryPlans } from '@classytic/mongokit/testkit';
+const watch = watchQueryPlans({ connection, maxExaminedRatio: 10, minExamined: 100 });
+// ... run the suite or a load mix ...
+await watch.settle();
+console.table(watch.shapes().slice(0, 10)); // most examined first
+watch.assertClean();
+```
+
 ### Transactions
 
 ```ts

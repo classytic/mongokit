@@ -25,17 +25,37 @@
  */
 
 import { createMongoMemory, type MongoMemoryHandle } from '../../src/testkit/index.js';
+import { sharedTestMongo, testDatabaseName, testMongoMode, withDatabase } from '../../src/testkit/shared-db.js';
 
 // Through the testkit, not `MongoMemoryReplSet.create()`: stop cleans up the
 // data dir, a run killed before teardown is cleaned up on exit, and abandoned
 // `mongo-mem-*` dirs from earlier killed runs are swept (see src/testkit/mongo-tmp.ts).
 let replset: MongoMemoryHandle | undefined;
 
+// Default on a dev PC: the shared dev-infra server (dev-mongo, D:/projects/dev-infra/README.md), one
+// database for the run (`test_mongokit_<runId>_wall`, dropped at teardown; files keep unique collection
+// names as before). `TEST_MONGO=memory` (CI's default) keeps the in-memory replica set below.
+const shared = sharedTestMongo({ project: 'mongokit' });
+let onShared = false;
+
 export async function setup(): Promise<void> {
   // Honor caller-provided URI (real mongo, CI replica set, etc.)
   if (process.env.MONGODB_URI) {
     // eslint-disable-next-line no-console
     console.log('[mongokit-tests] Using external MONGODB_URI, skipping memory server');
+    return;
+  }
+
+  if (testMongoMode() === 'shared') {
+    await shared.setup();
+    onShared = true;
+    // One database for the whole run: forks share it, as they shared the memory server's.
+    process.env.MONGODB_URI = withDatabase(
+      process.env.TEST_MONGO_BASE_URI as string,
+      testDatabaseName('mongokit', { worker: 'all' }),
+    );
+    process.env.MONGOKIT_TEST_SHARED_SERVER = '1';
+    process.env.MONGOKIT_TEST_REPLICA_SET = '1';
     return;
   }
 
@@ -51,6 +71,10 @@ export async function setup(): Promise<void> {
 }
 
 export async function teardown(): Promise<void> {
+  if (onShared) {
+    onShared = false;
+    await shared.teardown();
+  }
   if (replset) {
     await replset.stop();
     replset = undefined;

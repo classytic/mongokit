@@ -55,6 +55,35 @@ function toPlainRecord(item: unknown): unknown {
   }
 }
 
+/** The schema surface `selectFalsePaths` walks; duck-typed so a second mongoose copy still matches. */
+interface WalkableSchema {
+  eachPath(fn: (path: string, type: unknown) => void): unknown;
+}
+
+function isWalkableSchema(value: unknown): value is WalkableSchema {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as { eachPath?: unknown }).eachPath === 'function'
+  );
+}
+
+/** Every `select: false` path under `schema`; a hidden path's children are not listed again. */
+function selectFalsePaths(schema: unknown, prefix: string): string[] {
+  if (!isWalkableSchema(schema)) return [];
+  const out: string[] = [];
+  schema.eachPath((path, type) => {
+    const t = type as { options?: { select?: unknown }; selected?: unknown; schema?: unknown };
+    if (t.options?.select === false || t.selected === false) {
+      out.push(prefix + path);
+      return;
+    }
+    // Single-nested and array subdocuments carry their own schema.
+    out.push(...selectFalsePaths(t.schema, `${prefix}${path}.`));
+  });
+  return out;
+}
+
 function describeValue(value: unknown): string {
   if (value === null) return 'null';
   if (value === undefined) return 'undefined';
@@ -284,6 +313,15 @@ export class MongooseAdapter<TDoc = unknown, TModelDoc = unknown> implements Dat
    */
   hasFieldPath(name: string): boolean {
     return Boolean(this.model.schema?.paths?.[name]);
+  }
+
+  /**
+   * Paths a default read omits: `select: false` on the schema, dotted for nested and subdocument
+   * paths. A host strips them from every response, because a document a write returns (`save()`,
+   * `insertMany`) still carries them. Test: `tests/unit/adapter-hidden-field-paths.test.ts`.
+   */
+  hiddenFieldPaths(): string[] {
+    return selectFalsePaths(this.model.schema, '');
   }
 
   /**

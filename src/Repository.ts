@@ -2065,11 +2065,15 @@ export class Repository<TDoc = unknown> extends RepositoryBase {
         // $near / $nearSphere doesn't compose with keyset (Mongo applies its
         // own implicit ordering), so the assertion below is safe in practice;
         // callers using $near should not request mode: 'keyset'.
+        // A count only when THIS call asks for one: the repository's defaultCountStrategy never
+        // applies to a cursor list (docs/pagination.md, "Counts").
+        const keysetCount = context.countStrategy ?? params.countStrategy;
         result = await this._pagination.stream({
           ...paginationOptions,
           sort: paginationOptions.sort as SortSpec,
           after,
           before,
+          ...(keysetCount ? { countStrategy: keysetCount } : {}),
         });
       } else {
         // Offset pagination (page-based) - default.
@@ -4214,7 +4218,7 @@ export class Repository<TDoc = unknown> extends RepositoryBase {
         if (isKeyset && sort) {
           const parsedSort = this._parseSort(sort);
           const { validateKeysetSort } = await import('./pagination/utils/sort.js');
-          const { encodeCursor, resolveCursorFilter } = await import(
+          const { encodeCursor, resolveCursorSegments } = await import(
             './pagination/utils/cursor.js'
           );
           const { getPrimaryField } = await import('./pagination/utils/sort.js');
@@ -4226,8 +4230,10 @@ export class Repository<TDoc = unknown> extends RepositoryBase {
           const cursorVersion = this._pagination.config.cursorVersion ?? 1;
           const minCursorVersion = this._pagination.config.minCursorVersion ?? 1;
           const scope = cursorScope(this.Model.collection.collectionName, filters || {}, collation);
-          const matchFilters = after
-            ? resolveCursorFilter(
+          // Ordered segments (one unless the cursor holds null before another sort key, where the
+          // server's merge misorders missing against null: `buildKeysetSegments`).
+          const segments = after
+            ? resolveCursorSegments(
                 after,
                 normalizedSort,
                 cursorVersion,
@@ -4238,7 +4244,7 @@ export class Repository<TDoc = unknown> extends RepositoryBase {
                 // The third cursor-minting site: signed and scoped like the other two.
                 this._pagination.config.cursorSecret,
               )
-            : { ...(filters || {}) };
+            : [{ filter: { ...(filters || {}) }, sort: normalizedSort }];
 
           // Ensure sort fields are in projection so cursor encoding has the values
           if (projection) {
@@ -4252,21 +4258,27 @@ export class Repository<TDoc = unknown> extends RepositoryBase {
             }
           }
 
-          // Build pipeline: match → sort → limit+1 → lookup → project
-          const pipeline: PipelineStage[] = [];
-          if (Object.keys(matchFilters).length > 0) {
-            pipeline.push({ $match: matchFilters });
-          }
-          pipeline.push({ $sort: normalizedSort });
-          pipeline.push({ $limit: limit + 1 });
-          appendLookupStages(pipeline);
+          // Build pipeline per segment: match → sort → limit → lookup → project
+          const data: (TDoc & Record<string, unknown>)[] = [];
+          for (const segment of segments) {
+            const need = limit + 1 - data.length;
+            if (need <= 0) break;
+            const matchFilters = segment.filter as Record<string, unknown>;
+            const pipeline: PipelineStage[] = [];
+            if (Object.keys(matchFilters).length > 0) {
+              pipeline.push({ $match: matchFilters });
+            }
+            pipeline.push({ $sort: segment.sort });
+            pipeline.push({ $limit: need });
+            appendLookupStages(pipeline);
 
-          const aggregation = this.Model.aggregate(this._scopeJoins(pipeline, context)).session(
-            session || null,
-          );
-          if (collation) aggregation.collation(collation);
-          applyToAggregate(aggregation, this._opts('aggregate', context));
-          const data = (await aggregation) as (TDoc & Record<string, unknown>)[];
+            const aggregation = this.Model.aggregate(this._scopeJoins(pipeline, context)).session(
+              session || null,
+            );
+            if (collation) aggregation.collation(collation);
+            applyToAggregate(aggregation, this._opts('aggregate', context));
+            data.push(...((await aggregation) as (TDoc & Record<string, unknown>)[]));
+          }
 
           const hasMore = data.length > limit;
           if (hasMore) data.pop();

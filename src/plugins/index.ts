@@ -95,6 +95,7 @@ export {
   type RetentionPurgeRequest,
 } from './retention-purge.js';
 export { type SearchKeysPluginOptions, searchKeysPlugin } from './search-keys.plugin.js';
+export { type SlugPluginOptions, slugPlugin } from './slug.plugin.js';
 export type { SoftDeleteMethods } from './soft-delete.plugin.js';
 export { softDeletePlugin } from './soft-delete.plugin.js';
 export type { SubdocumentMethods } from './subdocument.plugin.js';

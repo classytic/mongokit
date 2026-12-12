@@ -32,6 +32,7 @@ import { batchOperationsPlugin } from '../plugins/batch-operations.plugin.js';
 import { methodRegistryPlugin } from '../plugins/method-registry.plugin.js';
 import { Repository } from '../Repository.js';
 import type { PaginationConfig } from '../types/pagination.js';
+import { warn } from '../utils/logger.js';
 
 /** Delivery states. `dead_letter` is terminal and operator-visible. */
 export const OUTBOX_STATUSES = ['pending', 'delivered', 'dead_letter'] as const;
@@ -232,11 +233,41 @@ export function createOutboxRepository(
   connection: Connection,
   options: OutboxRepositoryOptions = {},
 ): Repository<Record<string, unknown>> {
-  const { plugins = [], pagination, ...modelOptions } = options;
+  const { plugins = [], pagination, ensureIndexes = true, ...modelOptions } = options;
+  const model = createOutboxModel(connection, modelOptions);
+  if (ensureIndexes) ensureOutboxIndexes(model);
   return new Repository(
-    createOutboxModel(connection, modelOptions),
+    model,
     [methodRegistryPlugin(), batchOperationsPlugin(), ...plugins] as never,
     { maxLimit: 0, ...pagination },
+  );
+}
+
+const ensured = new WeakSet<object>();
+
+/**
+ * Build the outbox's indexes once per model, whatever the connection's `autoIndex`.
+ *
+ * Production hosts run with `autoIndex: false` and build each model's indexes themselves. The outbox
+ * model is built HERE, so nothing in the host lists it, and its claim index silently never existed: the
+ * IMS lab S1 (2026-12-12) found `event_outbox` with only `_id` in production configuration, so every relay
+ * pass scanned the whole table (about 8,000 documents examined per incident report, growing with the
+ * table). The claim, retention and dedupe indexes are not optional, so the repository builds them.
+ * Idempotent (`createIndexes` on existing indexes is a no-op); a failure is logged, never thrown into
+ * the caller (the relay still works, slowly) and retried on the next repository built for the model.
+ * Returns the build so a boot step may await it.
+ */
+export function ensureOutboxIndexes(model: Model<Record<string, unknown>>): Promise<void> {
+  if (ensured.has(model)) return Promise.resolve();
+  ensured.add(model);
+  return model.createIndexes().then(
+    () => undefined,
+    (err: unknown) => {
+      ensured.delete(model);
+      warn(
+        `[mongokit] outbox '${model.collection.collectionName}': building its indexes failed (${err instanceof Error ? err.message : String(err)}); every relay pass scans the table until they exist`,
+      );
+    },
   );
 }
 
@@ -249,4 +280,9 @@ export interface OutboxRepositoryOptions extends OutboxModelOptions {
    * must then stay at or below it, or each pass is clamped to the cap.
    */
   pagination?: PaginationConfig;
+  /**
+   * Build the outbox indexes now (default `true`; see {@link ensureOutboxIndexes}). `false` for a host
+   * that builds every index in a deploy step and wants no index build from the app.
+   */
+  ensureIndexes?: boolean;
 }

@@ -57,7 +57,7 @@ export interface DomainEvent<T = unknown> {
 }
 
 /** Matches arc's `OutboxStore`. */
-export interface OutboxStore {
+interface OutboxStore {
   save(event: DomainEvent): Promise<void>;
   getPending(limit: number): Promise<DomainEvent[]>;
   acknowledge(eventId: string): Promise<void>;

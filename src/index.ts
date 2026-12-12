@@ -99,6 +99,21 @@ export { createRepository } from './create-repository.js';
 // aggregation hooks or custom routes (mirrors what arc's IR aggregation
 // path uses internally so wire-shape stays consistent across both).
 export { compileFilterToMongo } from './filter/compile.js';
+/** The pagination index standard (docs/pagination.md): declare ESR + `_id` list indexes, build them at boot. */
+export {
+  type EnsureDeclaredIndexesOptions,
+  type EnsureDeclaredIndexesReport,
+  ensureDeclaredIndexes,
+} from './indexes/ensure-indexes.js';
+export {
+  declareListIndexes,
+  type IndexDirection,
+  type ListIndexReport,
+  type ListIndexSpec,
+  listIndexSpecFrom,
+  type RecommendedIndex,
+  recommendListIndexes,
+} from './indexes/list-indexes.js';
 export {
   defineModels,
   type ExistingModelPolicy,
@@ -139,8 +154,15 @@ export {
 /** A repository as a repo-core `KeysetSource` for `mergeKeysetPages`. */
 export { type KeysetSourceOptions, keysetSource } from './pagination/keyset-source.js';
 export { type CountMemoKey, PaginationEngine } from './pagination/PaginationEngine.js';
+/** Plan advisor: explain each list shape once and warn on COLLSCAN / in-memory SORT (dev by default). */
+export {
+  type PlanAdvice,
+  type PlanAdvisorOptions,
+  resetPlanAdvisor,
+} from './pagination/plan-advisor.js';
 /** Closed codes of the pagination guards (deep offset, invalid / out-of-scope cursor). */
 export { PAGINATION_ERROR_CODES } from './pagination/utils/guards.js';
+export type { SchemaIndexTuple } from './pagination/utils/index-hint.js';
 export type { AggregateHelpersMethods } from './plugins/aggregate-helpers.plugin.js';
 export { aggregateHelpersPlugin } from './plugins/aggregate-helpers.plugin.js';
 export {
@@ -254,6 +276,7 @@ export {
   type SearchKeysPluginOptions,
   searchKeysPlugin,
 } from './plugins/search-keys.plugin.js';
+export { type SlugPluginOptions, slugPlugin } from './plugins/slug.plugin.js';
 export type { SoftDeleteMethods } from './plugins/soft-delete.plugin.js';
 export { softDeletePlugin } from './plugins/soft-delete.plugin.js';
 export type { SubdocumentMethods } from './plugins/subdocument.plugin.js';
@@ -384,6 +407,7 @@ export type {
   CursorPayload,
   CursorSecret,
   DecodedCursor,
+  KeysetCountExtras,
   KeysetPaginationOptions,
   MongokitPageExtras,
   OffsetPaginationOptions,

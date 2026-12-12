@@ -337,3 +337,24 @@ async function runIndexCheck(model: CheckedModel, options: IndexCheckPluginOptio
     );
   }
 }
+
+// The pagination index standard (docs/pagination.md): derive and declare the ESR + `_id` indexes a list
+// needs, and build every declared index the database lacks at boot. Same subpath, one import for hosts.
+export {
+  type EnsureDeclaredIndexesOptions,
+  type EnsureDeclaredIndexesReport,
+  ensureDeclaredIndexes,
+  type IndexBuildingConnection,
+  type IndexBuildingModel,
+} from './ensure-indexes.js';
+export {
+  declareListIndexes,
+  type IndexDeclaringSchema,
+  type ListIndexReport,
+  type ListIndexSpec,
+  type ListSort,
+  listIndexSpecFrom,
+  parseListSort,
+  type RecommendedIndex,
+  recommendListIndexes,
+} from './list-indexes.js';

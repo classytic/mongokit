@@ -102,6 +102,44 @@ export function recommendKeysetIndex(
 }
 
 /**
+ * Is `sort` ALREADY a total order over the rows `filters` selects, through a declared unique index?
+ *
+ * A unique index (not partial, not sparse, no collation: each of those lets two rows share the key as the
+ * sort sees it) whose every key is either a sort key or pinned by a scalar equality in the filter admits
+ * no two rows that tie on the sort: `{ incidentId: 1, seq: 1 }` unique, `filter { incidentId }`,
+ * `sort { seq: 1 }`. Then the unique key IS the tiebreaker, and appending `_id` would only stop the
+ * index serving the sort. `$in` does not pin (rows of two incident ids can share a `seq`).
+ */
+export function sortIsTotalByUniqueIndex(
+  indexes: SchemaIndexTuple[],
+  filters: Record<string, unknown>,
+  sort: Record<string, 1 | -1>,
+): boolean {
+  const pinned = new Set(
+    Object.entries(filters)
+      .filter(([k, v]) => {
+        if (k.startsWith('$')) return false;
+        if (v === null || typeof v !== 'object' || Array.isArray(v)) return v !== null;
+        const ops = Object.keys(v as Record<string, unknown>);
+        if (ops.length === 0 || !ops.every((o) => o.startsWith('$'))) {
+          return !(v instanceof RegExp);
+        }
+        return ops.length === 1 && ops[0] === '$eq' && (v as { $eq: unknown }).$eq !== null;
+      })
+      .map(([k]) => k),
+  );
+  for (const [spec, options] of indexes) {
+    const o = (options ?? {}) as Record<string, unknown>;
+    if (o.unique !== true || o.sparse === true || o.partialFilterExpression || o.collation)
+      continue;
+    const keys = Object.entries(spec ?? {});
+    if (keys.length === 0 || keys.some(([, d]) => typeof d !== 'number')) continue;
+    if (keys.every(([k]) => k in sort || pinned.has(k))) return true;
+  }
+  return false;
+}
+
+/**
  * Read a Mongoose schema's declared indexes, defensively.
  * Returns an empty array on any introspection failure.
  */
