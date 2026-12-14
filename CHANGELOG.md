@@ -3,7 +3,6 @@
 ## Unreleased
 
 - Built with tsdown 0.23 and TypeScript 7 (declarations keep their docblocks), tested on vitest 5; installs with pnpm; release notes come from changesets. Consumers: none to change.
-- Added `MongooseAdapter.hiddenFieldPaths()`: every `select: false` path of the model (nested and subdocument paths dotted), so a host strips from a write's response what a read omits (`save()` returns the whole document). arc 2.59 reads it and hides those paths from every response and write. Consumers: none to change. Test: `tests/unit/adapter-hidden-field-paths.test.ts`.
 
 All notable changes to this project are documented here.
 
@@ -21,8 +20,15 @@ adhering to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Unreleased
 
+- Shared test database: tests now default to dev-infra's TEST server `test-mongo` (`TEST_MONGO_SERVER_URI`, `mongodb://127.0.0.1:27101/?replicaSet=rst`, data on tmpfs) instead of the dev data server (`DEV_MONGO_URI`, kept). Measured 2026-12-12: 200 index creations took 3.9 s on the dev server's volume (fsync in the Docker VM) and 0.8 s on tmpfs; app boots in parallel test workers timed out on the former. `TEST_MONGO_URI` still overrides. Consumers: none to change.
+
+### 3.51.1 — 2026-12-13
+
+- `buildCrudSchemasFromModel` no longer advertises a `select: false` path: it is dropped from the generated create, update, list-query and response schemas, from the same source as `hiddenFieldPaths()` (`src/utils/hidden-paths.ts`). Consumers: none to change; a body carrying such a path is refused by a strict schema. Test: `tests/unit/schema-hidden-paths.test.ts`.
+
 ### 3.51.0 — 2026-12-13
 
+- Added `MongooseAdapter.hiddenFieldPaths()`: every `select: false` path of the model (nested and subdocument paths dotted), so a host strips from a write's response what a read omits (`save()` returns the whole document). arc 2.59 reads it and hides those paths from every response and write. Consumers: none to change. Test: `tests/unit/adapter-hidden-field-paths.test.ts`.
 - `IndexDirection` and `SchemaIndexTuple` types are exported (they appear in the list-index helper signatures).
 
 - Added the shared test database helper (`./testkit`, `src/testkit/shared-db.ts`): `sharedTestMongo({ project })` (vitest globalSetup pair), `useTestDatabase({ project })`, `testDatabaseName`, `dropTestDatabases({ olderThanMs, project, runId })`, `DEV_MONGO_URI`. Tests use ONE shared server per machine (dev-infra `dev-mongo`, 127.0.0.1:27100, rs0) and a database per run and worker (`test_<project>_<runId>_w<worker>`), dropped at teardown; `TEST_MONGO=memory` (default under `CI`) starts one in-memory replica set per run with a 0.25 GB cache instead. A down shared server fails the run with the command that starts it. Consumers: none to change; opt in per project.

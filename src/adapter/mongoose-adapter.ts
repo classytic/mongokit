@@ -25,6 +25,7 @@ import { matchesRecordFilter } from '@classytic/repo-core/filter';
 import type { SchemaBuilderOptions, SchemaGenerator } from '@classytic/repo-core/schema';
 import { mergeFieldRuleConstraints } from '@classytic/repo-core/schema';
 import type { Model } from 'mongoose';
+import { selectFalsePaths } from '../utils/hidden-paths.js';
 import { warn } from '../utils/logger.js';
 import { buildCrudSchemasFromModel } from '../utils/mongooseToJsonSchema.js';
 import { isMongooseModel, type MongooseSchemaType } from './types.js';
@@ -53,35 +54,6 @@ function toPlainRecord(item: unknown): unknown {
   } catch {
     return item;
   }
-}
-
-/** The schema surface `selectFalsePaths` walks; duck-typed so a second mongoose copy still matches. */
-interface WalkableSchema {
-  eachPath(fn: (path: string, type: unknown) => void): unknown;
-}
-
-function isWalkableSchema(value: unknown): value is WalkableSchema {
-  return (
-    typeof value === 'object' &&
-    value !== null &&
-    typeof (value as { eachPath?: unknown }).eachPath === 'function'
-  );
-}
-
-/** Every `select: false` path under `schema`; a hidden path's children are not listed again. */
-function selectFalsePaths(schema: unknown, prefix: string): string[] {
-  if (!isWalkableSchema(schema)) return [];
-  const out: string[] = [];
-  schema.eachPath((path, type) => {
-    const t = type as { options?: { select?: unknown }; selected?: unknown; schema?: unknown };
-    if (t.options?.select === false || t.selected === false) {
-      out.push(prefix + path);
-      return;
-    }
-    // Single-nested and array subdocuments carry their own schema.
-    out.push(...selectFalsePaths(t.schema, `${prefix}${path}.`));
-  });
-  return out;
 }
 
 function describeValue(value: unknown): string {
@@ -321,7 +293,7 @@ export class MongooseAdapter<TDoc = unknown, TModelDoc = unknown> implements Dat
    * `insertMany`) still carries them. Test: `tests/unit/adapter-hidden-field-paths.test.ts`.
    */
   hiddenFieldPaths(): string[] {
-    return selectFalsePaths(this.model.schema, '');
+    return selectFalsePaths(this.model.schema);
   }
 
   /**

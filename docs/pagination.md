@@ -190,7 +190,9 @@ mixes null and missing values" [mixmax #377][mixmax-377]).
 **A server defect, and the cure.** The planner answers the `$or` with one index scan per branch merged by
 `SORT_MERGE`. Each scan orders null and missing as equal; the merge compares documents and puts **missing before
 null**. When the cursor holds null at a sort key followed by another, several branches share the null prefix and the
-merge interleaves them wrongly: pages repeat and skip rows. Reproduced on MongoDB 9.0.4 with 8 rows
+merge interleaves them wrongly: pages repeat and skip rows. Reported upstream as
+[SERVER-141586](https://jira.mongodb.org/browse/SERVER-141586) (2026-12-13; reproduced on 7.0.50, 8.0.40 and 9.0.8).
+Reproduced on MongoDB 9.0.4 with 8 rows
 (`tests/integration/keyset-null-merge.test.ts` pins the server behaviour; an in-memory sort of the same query is
 correct). mongokit therefore splits such a continuation into ordered segments (`buildKeysetSegments`): first the rest
 of the cursor's null group with the null prefix pinned by equality and dropped from the sort (the merge never compares

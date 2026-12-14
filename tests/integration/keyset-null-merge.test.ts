@@ -6,6 +6,8 @@
  * With a cursor holding null at a sort key followed by another, several branches share the null prefix and
  * the merge interleaves them wrongly: rows repeat and others are skipped.
  *
+ * Reported upstream: https://jira.mongodb.org/browse/SERVER-141586 (2026-12-13; 7.0.50, 8.0.40, 9.0.8).
+ *
  * The first test documents the server behaviour on the single-`$or` form (if it ever fails, the server
  * fixed the merge and the split is no longer needed, but stays correct). The second asserts the engine's
  * segmented continuation returns exactly the next rows of a full sorted read.

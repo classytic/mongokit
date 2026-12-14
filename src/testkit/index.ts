@@ -368,6 +368,7 @@ export {
   sharedMongoUri,
   sharedTestMongo,
   TEST_MEMORY_CACHE_GB,
+  TEST_MONGO_SERVER_URI,
   type TestDatabase,
   type TestMongoMode,
   testDatabaseName,

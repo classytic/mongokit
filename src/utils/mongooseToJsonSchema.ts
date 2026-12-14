@@ -36,6 +36,7 @@ import {
   type SchemaGenerator,
 } from '@classytic/repo-core/schema';
 import mongoose, { type Schema } from 'mongoose';
+import { selectFalsePaths } from './hidden-paths.js';
 import { isObjectIdInstance } from './id-resolution.js';
 
 function isMongooseSchema(value: unknown): value is Schema {
@@ -75,10 +76,12 @@ export function buildCrudSchemasFromMongooseSchema(
   mongooseSchema: Schema,
   options: SchemaBuilderOptions = {},
 ): CrudSchemasFramework {
+  // A `select: false` path is never an input and never in a response (arc strips it).
+  const hidden = selectFalsePaths(mongooseSchema);
   // Use schema.paths for accurate type information
-  const jsonCreate = buildJsonSchemaFromPaths(mongooseSchema, options);
+  const jsonCreate = omitSchemaPaths(buildJsonSchemaFromPaths(mongooseSchema, options), hidden);
   const jsonUpdate = buildJsonSchemaForUpdate(jsonCreate, options);
-  const jsonResponse = buildJsonSchemaForResponse(mongooseSchema, options);
+  const jsonResponse = omitSchemaPaths(buildJsonSchemaForResponse(mongooseSchema, options), hidden);
   // The :id param follows the model's `_id` type: the 24-hex pattern only for an ObjectId `_id`.
   const idPath = mongooseSchema.path('_id') as { instance?: string } | undefined;
   const idParam: JsonSchema =
@@ -89,7 +92,7 @@ export function buildCrudSchemasFromMongooseSchema(
 
   // For query, still use the old tree-based approach as it's simpler for filters
   const tree = (mongooseSchema as Schema & { obj?: Record<string, unknown> })?.obj || {};
-  const jsonQuery = buildJsonSchemaForQuery(tree, options);
+  const jsonQuery = omitSchemaPaths(buildJsonSchemaForQuery(tree, options), hidden);
 
   return {
     createBody: jsonCreate,
@@ -137,6 +140,26 @@ const _conformance: SchemaGenerator<mongoose.Model<unknown>> = buildCrudSchemasF
 void _conformance;
 
 // ==== JSON Schema helpers ====
+
+/** Remove each dotted path from an object schema, through `properties` and array `items`. */
+function omitSchemaPaths(schema: JsonSchema, paths: readonly string[]): JsonSchema {
+  for (const path of paths) omitSchemaPath(schema, path.split('.'));
+  return schema;
+}
+
+function omitSchemaPath(node: unknown, segments: readonly string[]): void {
+  if (node === null || typeof node !== 'object') return;
+  const obj = node as { properties?: Record<string, unknown>; required?: unknown; items?: unknown };
+  if (obj.items) omitSchemaPath(obj.items, segments);
+  const [head, ...rest] = segments;
+  if (head === undefined || !obj.properties || !Object.hasOwn(obj.properties, head)) return;
+  if (rest.length > 0) {
+    omitSchemaPath(obj.properties[head], rest);
+    return;
+  }
+  delete obj.properties[head];
+  if (Array.isArray(obj.required)) obj.required = obj.required.filter((k) => k !== head);
+}
 
 /**
  * Build JSON schema from Mongoose schema.paths (accurate type information)

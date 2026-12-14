@@ -32,7 +32,7 @@ import { sharedTestMongo, testDatabaseName, testMongoMode, withDatabase } from '
 // `mongo-mem-*` dirs from earlier killed runs are swept (see src/testkit/mongo-tmp.ts).
 let replset: MongoMemoryHandle | undefined;
 
-// Default on a dev PC: the shared dev-infra server (dev-mongo, D:/projects/dev-infra/README.md), one
+// Default on a dev PC: the shared dev-infra test server (test-mongo, D:/projects/dev-infra/README.md), one
 // database for the run (`test_mongokit_<runId>_wall`, dropped at teardown; files keep unique collection
 // names as before). `TEST_MONGO=memory` (CI's default) keeps the in-memory replica set below.
 const shared = sharedTestMongo({ project: 'mongokit' });

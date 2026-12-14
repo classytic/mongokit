@@ -10,7 +10,7 @@
  * 32 GB development PC out of memory (single test mongods at 2 to 4.5 GB).
  *
  * The standard instead: ONE long-running server per machine (dev-infra's
- * `dev-mongo`: a single-node replica set rs0 on 127.0.0.1:27100, cache capped)
+ * `test-mongo`: a single-node replica set rst on 127.0.0.1:27101, data on tmpfs, cache capped)
  * and an isolated DATABASE per run and worker on it:
  *
  *     test_<project>_<runId>_<worker>[_<suffix>]
@@ -20,7 +20,7 @@
  *
  * ## Modes (`TEST_MONGO`)
  *
- * - `shared` (default): use `TEST_MONGO_URI`, else `DEV_MONGO_URI`. Not reachable
+ * - `shared` (default): use `TEST_MONGO_URI`, else `TEST_MONGO_SERVER_URI`. Not reachable
  *   = the run fails at once with the command that starts it. Never a silent
  *   fallback: a hidden memory server is exactly the cost this removes.
  * - `memory` (default when `CI` is set): ONE mongodb-memory-server replica set per
@@ -40,7 +40,7 @@
  * ```
  *
  * Hosts on `@classytic/arc-testkit`'s pool keep the pool and point its server
- * at the shared one (see `DEV_MONGO_URI`, `testDatabaseName`, `dropTestDatabases`).
+ * at the shared one (see `TEST_MONGO_SERVER_URI`, `testDatabaseName`, `dropTestDatabases`).
  */
 
 import { randomBytes } from 'node:crypto';
@@ -52,8 +52,14 @@ import {
   stopOnProcessExit,
 } from './mongo-tmp.js';
 
-/** dev-infra's shared server (D:/projects/dev-infra/compose.yaml). */
+/**
+ * dev-infra's DEV data server (`dev-mongo`, persistent volume). Since 3.51.1 tests no longer default to it:
+ * collection and index creation there pays a disk fsync in the Docker VM (3.9 s per 200 indexes, measured).
+ */
 export const DEV_MONGO_URI = 'mongodb://127.0.0.1:27100/?replicaSet=rs0';
+
+/** dev-infra's shared TEST server (`test-mongo`, data on tmpfs: 0.8 s per 200 indexes). The tests' default. */
+export const TEST_MONGO_SERVER_URI = 'mongodb://127.0.0.1:27101/?replicaSet=rst';
 
 /** What a run prints when the shared server is down. */
 export const DEV_MONGO_START_HINT =
@@ -77,9 +83,9 @@ export function testMongoMode(env: NodeJS.ProcessEnv = process.env): TestMongoMo
   return raw;
 }
 
-/** The shared server's URI: `TEST_MONGO_URI`, else `DEV_MONGO_URI`. */
+/** The shared server's URI: `TEST_MONGO_URI`, else `TEST_MONGO_SERVER_URI`. */
 export function sharedMongoUri(env: NodeJS.ProcessEnv = process.env): string {
-  return env.TEST_MONGO_URI?.trim() || DEV_MONGO_URI;
+  return env.TEST_MONGO_URI?.trim() || TEST_MONGO_SERVER_URI;
 }
 
 /**
