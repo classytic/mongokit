@@ -77,10 +77,44 @@ describe('betterAuthIndexPlugin', () => {
       plugins: [betterAuthIndexPlugin({ plugins: ['organization'] }) as never, organization()],
     });
     expect(indexesByTable.get('account')).toContainEqual(
-      expect.objectContaining({ name: 'account_providerId_accountId_idx' }),
+      expect.objectContaining({ name: 'account_providerId_accountId_uidx', unique: true }),
     );
     expect(indexesByTable.get('member')).toContainEqual(
       expect.objectContaining({ name: 'member_organizationId_userId_uidx', unique: true }),
+    );
+  });
+
+  it('allows one owner per provider identity alongside a lookup index', async () => {
+    const accounts = db().collection('account');
+    await accounts.createIndex(
+      { providerId: 1, accountId: 1 },
+      { name: 'account_providerId_accountId_idx' },
+    );
+    const auth = betterAuth({
+      secret: 'mongokit-better-auth-test-secret-32+chars',
+      baseURL: 'http://test',
+      database: mongodbAdapter(db()),
+      plugins: [betterAuthIndexPlugin()],
+    });
+    const { adapter } = await auth.$context;
+    const create = (providerId: string) =>
+      adapter.create({
+        model: 'account',
+        data: {
+          providerId,
+          accountId: 'subject',
+          userId: new mongoose.Types.ObjectId().toHexString(),
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+      });
+    const results = await Promise.allSettled([create('one'), create('one')]);
+    expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+    expect(await accounts.countDocuments({ providerId: 'one', accountId: 'subject' })).toBe(1);
+    await create('two');
+    expect(await accounts.countDocuments({ accountId: 'subject' })).toBe(2);
+    expect(await indexes('account')).toContainEqual(
+      expect.objectContaining({ name: 'account_providerId_accountId_uidx', unique: true }),
     );
   });
 

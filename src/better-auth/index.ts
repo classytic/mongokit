@@ -582,14 +582,14 @@ export interface BetterAuthTableIndex {
 /**
  * Lookups Better Auth runs that its own schema declares no index for, by the plugin that owns
  * the table. Fields are LOGICAL names; Better Auth resolves `fieldName` overrides and names the index.
- *   - `account (providerId, accountId)`: the credential lookup at sign-in
+ *   - `account (providerId, accountId)`: one local owner per provider identity
  *   - `member (organizationId, userId)`: the membership check; one row per user per organization
  *   - `teamMember (teamId, userId)`: the team membership check
  */
 export const BA_SCHEMA_INDEXES_BY_PLUGIN: Readonly<
   Record<string, Readonly<Record<string, readonly BetterAuthTableIndex[]>>>
 > = {
-  core: { account: [{ fields: ['providerId', 'accountId'] }] },
+  core: { account: [{ fields: ['providerId', 'accountId'], unique: true }] },
   organization: { member: [{ fields: ['organizationId', 'userId'], unique: true }] },
   'organization-teams': { teamMember: [{ fields: ['teamId', 'userId'] }] },
 };
