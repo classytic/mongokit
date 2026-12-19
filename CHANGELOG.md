@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `./better-auth` enforces one owner per provider identity using the unique `providerId, accountId` index. Audit existing accounts for duplicate and incomplete identities before enabling writes.
+
 - Built with tsdown 0.23 and TypeScript 7 (declarations keep their docblocks), tested on vitest 5; installs with pnpm; release notes come from changesets. Consumers: none to change.
 
 All notable changes to this project are documented here.
