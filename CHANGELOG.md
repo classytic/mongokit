@@ -1,8 +1,11 @@
 # Changelog
 
-## Unreleased
+## 3.52.0 — 2026-12-20
 
 - `./better-auth` enforces one owner per provider identity using the unique `providerId, accountId` index. Audit existing accounts for duplicate and incomplete identities before enabling writes.
+
+- `MongoChangeLogStore.appendIfVersion(entry, expectedVersion)`: append only while the document's latest recorded version is the expected one, checked and written in one transaction that also raises the counter row's `fences`, so racing conditional appends serialise and the loser answers `{ appended: false, version }`. Additive; consumers: a publisher that computes a document's next version from its own read (`@spinekit/pos` booking blocks). Test: `tests/integration/change-log-append-if-version.test.ts`.
+
 
 - Built with tsdown 0.23 and TypeScript 7 (declarations keep their docblocks), tested on vitest 5; installs with pnpm; release notes come from changesets. Consumers: none to change.
 
@@ -20,7 +23,7 @@ adhering to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Current Line
 
-### Unreleased
+### 3.52.0 — 2026-12-20
 
 - Shared test database: tests now default to dev-infra's TEST server `test-mongo` (`TEST_MONGO_SERVER_URI`, `mongodb://127.0.0.1:27101/?replicaSet=rst`, data on tmpfs) instead of the dev data server (`DEV_MONGO_URI`, kept). Measured 2026-12-12: 200 index creations took 3.9 s on the dev server's volume (fsync in the Docker VM) and 0.8 s on tmpfs; app boots in parallel test workers timed out on the former. `TEST_MONGO_URI` still overrides. Consumers: none to change.
 

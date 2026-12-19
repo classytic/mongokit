@@ -140,6 +140,8 @@ export function createChangeLogModels(
           lockBy: { type: String },
           /** `prune`'s feed-wide horizon: the highest seq it deleted. An unfiltered cursor below it is expired. */
           horizon: { type: Number },
+          /** Raised by every `appendIfVersion`: the write that makes two of them conflict. */
+          fences: { type: Number },
         },
         { collection: `${collection}_counter`, versionKey: false },
       ),
@@ -306,6 +308,17 @@ export interface MongoChangeLogStore extends ChangeLogStore {
     docId: string,
     options?: { tenantId?: string | null; session?: unknown },
   ): Promise<ChangeEntry | null>;
+  /**
+   * Append only while the document's latest recorded version (`latestOf`; 0 when none) is `expectedVersion`. The check
+   * and the append are one transaction that also writes the feed's counter row, so conditional appends racing on any
+   * document serialise: the loser's transaction is retried, re-reads, and answers `{ appended: false, version }`. For a
+   * publisher whose lease can lapse between its read and its write: two writers never record different documents under
+   * one version. Needs a replica set.
+   */
+  appendIfVersion(
+    entry: Parameters<ChangeLogStore['append']>[0],
+    expectedVersion: number,
+  ): Promise<{ appended: true; entry: ChangeEntry } | { appended: false; version: number }>;
 }
 
 const SEQUENCER_BATCH = 500;
@@ -629,8 +642,31 @@ export function createChangeLogStore(
     cursor: toCursor(row.seq as number),
   });
 
-  return {
+  const store: MongoChangeLogStore = {
     sequencePending,
+
+    async appendIfVersion(entry, expectedVersion) {
+      if (!Number.isSafeInteger(expectedVersion) || expectedVersion < 0) {
+        throw new Error(
+          `[mongokit:sync] expectedVersion must be a non-negative integer, got ${String(expectedVersion)}`,
+        );
+      }
+      return withTransaction(entries.db, async (session) => {
+        const latest = await store.latestOf(entry.scope, entry.docId, {
+          tenantId: entry.tenantId ?? null,
+          session,
+        });
+        const version = latest?.version ?? 0;
+        if (version !== expectedVersion) return { appended: false as const, version };
+        // Every conditional append writes this one row, so two in flight conflict and the second re-reads.
+        await counter.collection.updateOne(
+          { _id: counterId },
+          { $inc: { fences: 1 }, $setOnInsert: { seq: 0 } },
+          { upsert: true, session },
+        );
+        return { appended: true as const, entry: await store.append(entry, { session }) };
+      });
+    },
 
     async stage(entry, options) {
       if (!deferred || !pending) {
@@ -966,6 +1002,7 @@ export function createChangeLogStore(
       return horizon > 0 ? toCursor(horizon) : '';
     },
   };
+  return store;
 }
 
 export interface CommandStreamModelOptions {
